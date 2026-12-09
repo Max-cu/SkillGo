@@ -9,8 +9,8 @@ import pytest
 import yaml
 
 
-@pytest.mark.parametrize('configured,expected', [(None, True), ('true', True), ('false', False)])
-def test_default_receipt_and_explicit_full_verification(configured, expected):
+@pytest.mark.parametrize('configured,expected', [(None, False), ('true', True), ('false', False)])
+def test_default_full_verification_and_explicit_delivery_modes(configured, expected):
     env = dict(os.environ)
     env.pop('SKILLGO_ARTIFACT_DELIVERY_ONLY', None)
     env.pop('SKILLGO_DELIVERY_ONLY_SKILL_IDS', None)
@@ -32,12 +32,12 @@ print(json.dumps({'policy': settings.artifact_delivery_only,
     assert actual == {'policy': expected, 'arbitrary_skill': expected, 'generic_delivery_tools': True}
 
 
-def test_sample_envs_and_compose_do_not_disable_default_delivery():
+def test_sample_envs_and_compose_default_to_full_verification():
     root = Path(__file__).resolve().parents[2]
     for name in ['.env.example', 'backend/.env.example', 'deploy/ecs.env.example']:
         entries = [line for line in (root/name).read_text(encoding='utf-8').splitlines()
                    if line.startswith('SKILLGO_ARTIFACT_DELIVERY_ONLY=')]
-        assert entries == ['SKILLGO_ARTIFACT_DELIVERY_ONLY=true']
+        assert entries == ['SKILLGO_ARTIFACT_DELIVERY_ONLY=false']
     compose = yaml.safe_load((root/'compose.yaml').read_text(encoding='utf-8'))
     for service in ['api', 'worker']:
-        assert compose['services'][service]['environment']['SKILLGO_ARTIFACT_DELIVERY_ONLY'] == '${SKILLGO_ARTIFACT_DELIVERY_ONLY:-true}'
+        assert compose['services'][service]['environment']['SKILLGO_ARTIFACT_DELIVERY_ONLY'] == '${SKILLGO_ARTIFACT_DELIVERY_ONLY:-false}'

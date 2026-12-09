@@ -148,7 +148,11 @@ def test_worker_hands_off_prepared_environment_and_blocks_reinstall(client, user
             assert kwargs['image_id'] == IMAGE
         def __enter__(self): return self
         def __exit__(self, *args): pass
-        def put_files(self, files): self.files.update({f'/workspace/{path}': data for path, data in files.items()})
+        def put_files(self, files):
+            self.files.update({
+                f'/workspace/{path}': data if isinstance(data, bytes) else data.read_bytes()
+                for path, data in files.items()
+            })
         async def command(self, argv, **kwargs):
             self.calls.append(argv)
             assert 'pip' not in str(argv)
