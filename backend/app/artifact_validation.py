@@ -3,10 +3,13 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import posixpath
 import re
 import zipfile
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
+from urllib.parse import unquote
+from xml.etree import ElementTree
 
 from .sandbox_runtime import SandboxRuntimeError
 
@@ -16,6 +19,14 @@ if TYPE_CHECKING:
 
 OUTPUT_ROOT = PurePosixPath("/workspace/output")
 ARTIFACT_FILENAME_MAX = 180
+PRESENTATION_NAMESPACES = {
+    "http://schemas.openxmlformats.org/presentationml/2006/main",
+    "http://purl.oclc.org/ooxml/presentationml/main",
+}
+OFFICE_RELATIONSHIP_NAMESPACES = {
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships",
+}
 # Characters that are unsafe in storage keys, download filenames or common
 # filesystems; unicode letters/digits and CJK names are intentionally allowed.
 _UNSAFE_NAME_CHARS = re.compile(r"[\x00-\x1f<>:\"/\\|?*\u007f]+")
@@ -110,7 +121,42 @@ def unique_artifact_filenames(paths: list[str]) -> dict[str, str]:
     return {raw_path: name for name, raw_path in chosen.items()}
 
 
-def validate_artifact_content(filename: str, data: bytes) -> None:
+def pptx_only(paths: list[str]) -> bool:
+    return bool(paths) and all(PurePosixPath(path).suffix.lower() == ".pptx" for path in paths)
+
+
+def _pptx_slide_count(archive: zipfile.ZipFile) -> int:
+    presentation = ElementTree.fromstring(archive.read("ppt/presentation.xml"))
+    namespace = presentation.tag[1:].partition("}")[0]
+    if namespace not in PRESENTATION_NAMESPACES or presentation.tag != f"{{{namespace}}}presentation":
+        raise ValueError("Invalid presentation XML")
+    slides = presentation.findall(f"{{{namespace}}}sldIdLst/{{{namespace}}}sldId")
+    if not slides:
+        raise ValueError("Presentation contains no slides")
+    relationships = {
+        rel.attrib["Id"]: rel
+        for rel in ElementTree.fromstring(archive.read("ppt/_rels/presentation.xml.rels"))
+    }
+    slide_types = {f"{ns}/slide" for ns in OFFICE_RELATIONSHIP_NAMESPACES}
+    parts = set()
+    for slide in slides:
+        relationship = next((relationships.get(slide.get(f"{{{ns}}}id"))
+                             for ns in OFFICE_RELATIONSHIP_NAMESPACES
+                             if f"{{{ns}}}id" in slide.attrib), None)
+        if (relationship is None or relationship.get("Type") not in slide_types
+                or relationship.get("TargetMode") == "External"):
+            raise ValueError("Invalid slide relationship")
+        target = unquote(relationship.attrib["Target"])
+        part = posixpath.normpath(posixpath.join("ppt", target)).lstrip("/")
+        if part.startswith("../") or part in parts:
+            raise ValueError("Invalid or duplicate slide part")
+        parts.add(part)
+        if ElementTree.fromstring(archive.read(part)).tag != f"{{{namespace}}}sld":
+            raise ValueError("Invalid slide XML")
+    return len(slides)
+
+
+def validate_artifact_content(filename: str, data: bytes) -> int | None:
     """Reject corrupt structured deliverables before they leave the sandbox."""
 
     if not data:
@@ -137,22 +183,22 @@ def validate_artifact_content(filename: str, data: bytes) -> None:
                         f"Office artifact expands beyond verification limits: {filename}",
                     )
                 bad_member = archive.testzip()
+                missing = sorted(office_members[suffix] - names)
+                if bad_member or missing:
+                    raise SandboxRuntimeError(
+                        "ARTIFACT_CONTENT_INVALID",
+                        f"Corrupt {suffix[1:].upper()} artifact {filename}; missing={missing}, bad_member={bad_member}",
+                    )
+                if suffix == ".pptx":
+                    ElementTree.fromstring(archive.read("[Content_Types].xml"))
+                    return _pptx_slide_count(archive)
         except SandboxRuntimeError:
             raise
-        except (OSError, zipfile.BadZipFile) as exc:
+        except (OSError, zipfile.BadZipFile, ElementTree.ParseError, KeyError, ValueError, RuntimeError) as exc:
             raise SandboxRuntimeError(
                 "ARTIFACT_CONTENT_INVALID",
                 f"Invalid {suffix[1:].upper()} package: {filename}",
             ) from exc
-        missing = sorted(office_members[suffix] - names)
-        if bad_member or missing:
-            raise SandboxRuntimeError(
-                "ARTIFACT_CONTENT_INVALID",
-                (
-                    f"Corrupt {suffix[1:].upper()} artifact {filename}; "
-                    f"missing={missing}, bad_member={bad_member}"
-                ),
-            )
     elif suffix == ".pdf":
         if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-4096:]:
             raise SandboxRuntimeError(
@@ -181,7 +227,9 @@ def validate_artifact_content(filename: str, data: bytes) -> None:
 async def snapshot_sandbox_artifacts(
     sandbox: "DockerSandbox",
     paths: list[str] | None = None,
-    *, validate_content: bool = True,
+    *,
+    validate_content: bool = True,
+    pptx_slide_counts: dict[str, int] | None = None,
 ) -> dict[str, str]:
     """Return a verified path-to-SHA256 snapshot of current output artifacts.
 
@@ -210,6 +258,8 @@ async def snapshot_sandbox_artifacts(
                 "ARTIFACT_CONTENT_INVALID", f"Artifact is empty: {path}"
             )
         if validate_content:
-            validate_artifact_content(PurePosixPath(path).name, data)
+            slide_count = validate_artifact_content(PurePosixPath(path).name, data)
+            if pptx_slide_counts is not None and slide_count is not None:
+                pptx_slide_counts[path] = slide_count
         snapshot[path] = hashlib.sha256(data).hexdigest()
     return snapshot

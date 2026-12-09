@@ -5,9 +5,10 @@ import io
 import json
 import logging
 import tarfile
+import tempfile
 import time
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Iterable
 
 import docker
@@ -82,6 +83,7 @@ class SandboxCommandResult:
     output_files: dict[str, str] | None = None
     output_bytes: dict[str, int] | None = None
     output_excerpt: bool = False
+    effective_timeout_seconds: int | None = None
 
 
 def _workspace_path(value: str, *, allow_root: bool = True) -> str:
@@ -233,25 +235,29 @@ class DockerSandbox:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def put_files(self, files: dict[str, bytes]) -> None:
+    def put_files(self, files: dict[str, bytes | Path]) -> None:
         if self.volume is None:
             raise SandboxRuntimeError("SANDBOX_NOT_RUNNING", "Sandbox workspace is not ready")
         if self.container is not None:
             raise SandboxRuntimeError(
                 "SANDBOX_ALREADY_RUNNING", "Initial files must be staged before command execution"
             )
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w") as output:
-            for raw_path, data in files.items():
-                absolute = PurePosixPath(_workspace_path(raw_path, allow_root=False))
-                relative = str(absolute.relative_to(WORKSPACE_ROOT))
-                info = tarfile.TarInfo(relative)
-                info.size = len(data)
-                info.mode = 0o600
-                info.uid = 10001
-                info.gid = 10001
-                output.addfile(info, io.BytesIO(data))
-        archive.seek(0)
+        # Use the disk-backed storage volume for large tar files, not the Worker's small /tmp.
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, dir=settings.storage_root) as archive:
+            with tarfile.open(fileobj=archive, mode="w") as output:
+                for raw_path, data in files.items():
+                    absolute = PurePosixPath(_workspace_path(raw_path, allow_root=False))
+                    info = tarfile.TarInfo(str(absolute.relative_to(WORKSPACE_ROOT)))
+                    info.mode = 0o600
+                    info.uid = info.gid = 10001
+                    with data.open("rb") if isinstance(data, Path) else io.BytesIO(data) as source:
+                        info.size = source.seek(0, io.SEEK_END)
+                        source.seek(0)
+                        output.addfile(info, source)
+            archive.seek(0)
+            self._upload_workspace_archive(archive)
+
+    def _upload_workspace_archive(self, archive) -> None:
         helper = None
         try:
             helper = self.client.containers.create(
@@ -274,7 +280,7 @@ class DockerSandbox:
                 },
             )
             helper.start()
-            if not helper.put_archive(str(WORKSPACE_ROOT), archive.getvalue()):
+            if not helper.put_archive(str(WORKSPACE_ROOT), archive):
                 raise SandboxRuntimeError("SANDBOX_UPLOAD_FAILED", "Sandbox rejected uploaded files")
             ownership = helper.exec_run(
                 ["chown", "-R", "10001:10001", "/workspace"],
@@ -359,7 +365,7 @@ class DockerSandbox:
         stdout, stderr = result.output if isinstance(result.output, tuple) else (result.output, b"")
         if result.exit_code != 0:
             return SandboxCommandResult(int(result.exit_code), _decode(stdout), _decode(stderr),
-                                        elapsed_seconds=elapsed)
+                                        elapsed_seconds=elapsed, effective_timeout_seconds=timeout)
         try:
             captured = decode_capture(stdout)
         except (ValueError, TypeError, KeyError) as exc:
@@ -371,6 +377,7 @@ class DockerSandbox:
             stderr=_decode(captured['stderr']),
             timed_out=timed_out,
             elapsed_seconds=elapsed,
+            effective_timeout_seconds=timeout,
             output_files=captured['output_files'],
             output_bytes=captured['output_bytes'],
             output_excerpt=captured['inline_excerpt'],

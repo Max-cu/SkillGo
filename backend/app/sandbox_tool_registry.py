@@ -4,6 +4,7 @@ from pathlib import PurePosixPath
 from typing import Any
 import json
 
+from .artifact_validation import pptx_only
 from .config import settings
 from .dependency_policy import INSTALLATION_ERROR, installation_command, python_installs_dependencies
 
@@ -54,6 +55,20 @@ TOOL_NAMES = frozenset(
 
 WORKSPACE_MUTATING_TOOLS = frozenset({"write_file", "command", "run_python"})
 VERIFIER_TOOLS = frozenset({"command", "run_python"})
+
+
+def _validate_timeout(action: dict, tool: str) -> str | None:
+    timeout = action.get("timeout_seconds")
+    if timeout is not None and (
+        not isinstance(timeout, int) or isinstance(timeout, bool)
+    ):
+        return f"{tool} timeout_seconds must be an integer"
+    command_budget = settings.sandbox_command_timeout_seconds
+    if isinstance(timeout, int) and command_budget <= 0 and timeout < 0:
+        return f"{tool} timeout_seconds must be zero (unlimited) or positive"
+    if isinstance(timeout, int) and command_budget > 0 and not 1 <= timeout <= command_budget:
+        return f"{tool} timeout_seconds must be between 1 and {command_budget}"
+    return None
 
 
 def validate_agent_action(action: dict[str, Any]) -> str | None:
@@ -136,11 +151,19 @@ def validate_agent_action(action: dict[str, Any]) -> str | None:
             return 'reason must contain 1-500 characters'
         return None
     if action_name == "run_verifier":
+        artifacts = action.get("artifacts", [])
         if 'artifacts' in action:
-            artifacts=action['artifacts']
             if (not isinstance(artifacts,list) or not 1<=len(artifacts)<=50
                     or any(not isinstance(path,str) or not path or len(path)>1024 or '\x00' in path for path in artifacts)):
                 return 'run_verifier artifacts must declare 1-50 exact file paths'
+        if 'expected_slide_count' in action:
+            expected = action['expected_slide_count']
+            if len(artifacts) != 1 or not pptx_only(artifacts) or type(expected) is not int or expected < 1:
+                return 'expected_slide_count must be a positive integer for one declared PPTX'
+        if pptx_only(artifacts) and "argv" not in action:
+            if "cwd" in action and not isinstance(action["cwd"], str):
+                return "run_verifier cwd must be text"
+            return None
         return validate_agent_action({**{k:v for k,v in action.items() if k!='artifacts'}, "action": "command"})
     if action_name == 'write_json':
         normalized=_json_write_action(action)
@@ -284,16 +307,7 @@ def validate_agent_action(action: dict[str, Any]) -> str | None:
             )
         if "cwd" in action and not isinstance(action.get("cwd"), str):
             return "command cwd must be text"
-        timeout = action.get("timeout_seconds")
-        if timeout is not None and (
-            not isinstance(timeout, int) or isinstance(timeout, bool)
-        ):
-            return "command timeout_seconds must be an integer"
-        command_budget = settings.sandbox_command_timeout_seconds
-        if isinstance(timeout, int) and command_budget <= 0 and timeout < 0:
-            return "command timeout_seconds must be zero (unlimited) or positive"
-        if isinstance(timeout, int) and command_budget > 0 and not 1 <= timeout <= command_budget:
-            return f"command timeout_seconds must be between 1 and {command_budget}"
+        return _validate_timeout(action, action_name)
     elif action_name == "run_python":
         code = action.get("code")
         if not isinstance(code, str) or not code.strip():
@@ -309,13 +323,7 @@ def validate_agent_action(action: dict[str, Any]) -> str | None:
             return "run_python args may contain at most 16 items of 1000 characters"
         if "cwd" in action and not isinstance(action.get("cwd"), str):
             return "run_python cwd must be text"
-        timeout = action.get("timeout_seconds")
-        if timeout is not None and (
-            not isinstance(timeout, int) or isinstance(timeout, bool)
-        ):
-            return "run_python timeout_seconds must be an integer"
-        if isinstance(timeout, int) and not 1 <= timeout <= 600:
-            return "run_python timeout_seconds must be between 1 and 600"
+        return _validate_timeout(action, action_name)
     elif action_name == "block":
         for field in ("summary", "evidence"):
             if not isinstance(action.get(field), str) or not action.get(field, "").strip():

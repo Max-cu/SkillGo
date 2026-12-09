@@ -21,7 +21,7 @@ from ..attachment_analysis import (
     run_attachment_analyses,
 )
 from ..config import settings
-from ..attachment_requests import parse_existing_file_ids
+from ..attachment_requests import MAX_REQUEST_ATTACHMENTS, parse_existing_file_ids
 from ..conversation_service import can_run_version
 from ..database import get_db
 from ..deps import current_user
@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field
 from ..runtime_profile import version_runtime_profile
 from ..schemas import ArtifactRead, Message, WorkflowJobRead
 from ..security import verify_endpoint_key
-from ..services import add_audit
+from ..services import add_audit, resolve_endpoint_version
 from ..storage import storage
 from ..workflow_execution import add_job_event, execute_instruction_job_background, set_step
 from ..workspace_service import (
@@ -48,7 +48,6 @@ from ..workspace_service import (
 
 router = APIRouter(tags=["workflow-jobs"])
 MAX_JOB_SKILLS = 5
-MAX_JOB_FILES = 5
 
 
 def _owned_job(db: Session, job_id: str, user: User) -> WorkflowJob:
@@ -756,11 +755,13 @@ async def create_workflow_job(
     existing_ids = parse_existing_file_ids(existing_file_ids)
     if existing_ids and agent_conversation is None:
         raise HTTPException(status_code=422, detail="复用历史附件时必须指定当前工作台会话")
-    if len(incoming_uploads) + len(existing_ids) > MAX_JOB_FILES:
-        raise HTTPException(status_code=422, detail=f"一次任务最多可添加 {MAX_JOB_FILES} 个附件")
+    if len(incoming_uploads) + len(existing_ids) > MAX_REQUEST_ATTACHMENTS:
+        raise HTTPException(status_code=422, detail=f"一次任务最多可添加 {MAX_REQUEST_ATTACHMENTS} 个附件")
 
     resolved_inputs: list[tuple[bytes, str, str]] = []
     for upload in incoming_uploads:
+        if upload.size is not None and upload.size > settings.workspace_max_file_bytes:
+            raise HTTPException(status_code=422, detail="附件超过平台大小限制")
         data = await upload.read(settings.workspace_max_file_bytes + 1)
         if not data or len(data) > settings.workspace_max_file_bytes:
             raise HTTPException(status_code=422, detail="附件为空或超过平台大小限制")
@@ -958,7 +959,6 @@ async def create_workflow_job(
             if not (job.trigger == "chat_message" and item.filename == "task-request.txt")
         ]
         for item in visible_inputs:
-            input_data = storage.read(item.storage_path)
             message_file = AgentMessageFile(
                 conversation_id=agent_conversation.id,
                 message_id=user_message.id,
@@ -977,9 +977,9 @@ async def create_workflow_job(
             )
             db.add(message_file)
             db.flush()
-            message_file.storage_path = storage.put(
+            message_file.storage_path = storage.copy(
                 f"agent-files/{user.id[:8]}/{agent_conversation.id[:8]}/{message_file.id}/{item.filename}",
-                input_data,
+                item.storage_path,
             )
         db.add(
             AgentMessage(
@@ -1098,8 +1098,7 @@ async def invoke_workflow_endpoint(
     db: Session = Depends(get_db),
 ) -> WorkflowJobRead:
     endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
-    version = endpoint.skill_version
-    profile = version_runtime_profile(version)
+    profile = version_runtime_profile(endpoint.skill_version)
     if profile.get("execution_mode") != "sandbox_required":
         raise HTTPException(
             status_code=409,
@@ -1121,6 +1120,8 @@ async def invoke_workflow_endpoint(
     filename = None
     content_type = None
     if file is not None:
+        if file.size is not None and file.size > settings.workspace_max_file_bytes:
+            raise HTTPException(status_code=422, detail="附件超过平台大小限制")
         data = await file.read(settings.workspace_max_file_bytes + 1)
         if not data or len(data) > settings.workspace_max_file_bytes:
             raise HTTPException(status_code=422, detail="Input file is empty or exceeds the limit")
@@ -1138,7 +1139,13 @@ async def invoke_workflow_endpoint(
         replay = _replay_workflow_request(db, endpoint, response, idempotency_hash, request_fingerprint)
         if replay is not None:
             return replay
-    if not profile.get("runnable"):
+    version = resolve_endpoint_version(db, endpoint, profile)
+    if version is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "NO_ACTIVE_SKILL_VERSION", "message": "No compatible published Skill version is runnable"},
+        )
+    if not endpoint.follow_latest and not profile.get("runnable"):
         raise HTTPException(
             status_code=503,
             detail={
@@ -1571,7 +1578,6 @@ async def retry_workflow_job(
             db.add(user_message)
             db.flush()
             for item in visible_inputs:
-                data = storage.read(item.storage_path)
                 message_file = AgentMessageFile(
                     conversation_id=conversation.id,
                     message_id=user_message.id,
@@ -1590,9 +1596,9 @@ async def retry_workflow_job(
                 )
                 db.add(message_file)
                 db.flush()
-                message_file.storage_path = storage.put(
+                message_file.storage_path = storage.copy(
                     f"agent-files/{user.id[:8]}/{conversation.id[:8]}/{message_file.id}/{item.filename}",
-                    data,
+                    item.storage_path,
                 )
             db.add(
                 AgentMessage(

@@ -226,13 +226,12 @@ class AgentExecutionState:
         if cached:
             return (
                 f"Served from the pinned reference shelf ({path}); no sandbox "
-                "read was needed. The complete immutable text is held under "
-                f"reference_shelf['{path}'] — do not read this path again."
+                "read was needed. Reuse the complete text in "
+                f"reference_shelf['{path}'] while it remains pinned."
             )
         return (
             "Full reference text is now pinned in the execution state "
-            f"reference_shelf['{path}'] for the rest of the task. Do not "
-            "re-read or paginate this same path."
+            f"reference_shelf['{path}']. Reuse it while it remains pinned."
         )
 
     def _put_shelf(self, path: str, digest: str, size: int, text: str) -> None:
@@ -713,7 +712,7 @@ class AgentExecutionState:
         name = str(action.get("action") or "")
         if name not in OBSERVATION_TOOLS:
             return None
-        path = str(action.get("path") or "").strip()
+        path = str(action.get("path") or "")
         if not path:
             return None
         identity = {"action": name, "path": str(PurePosixPath(path))}
@@ -726,14 +725,18 @@ class AgentExecutionState:
         return action_fingerprint(identity)
 
     def _invalidate_stable_path(self, path: str) -> None:
-        path = str(path or "").strip()
         if not path:
             return
-        target = PurePosixPath(path)
+        # The sandbox resolves relative tool paths from /workspace. Older
+        # checkpoints may also contain absolute paths with redundant separators.
+        target = PurePosixPath("/workspace") / path
+        for pinned_path in list(self.reference_shelf):
+            if PurePosixPath(pinned_path) == target:
+                del self.reference_shelf[pinned_path]
         doomed = []
         for key in self._stable_path_cache:
             identity = json.loads(key)
-            observed = PurePosixPath(identity["path"])
+            observed = PurePosixPath("/workspace") / identity["path"]
             if observed == target or (identity["action"] == "list_files" and target.is_relative_to(observed)):
                 doomed.append(key)
         for key in doomed:

@@ -122,10 +122,8 @@ class Settings:
         os.getenv("SKILLGO_SANDBOX_JOB_TIMEOUT_SECONDS", "0")
     )
     sandbox_command_timeout_seconds: int = int(
-        # Default and clamp ceiling for one sandbox command. Raised to 3000
-        # (2026-09-24) because large drawing-check batches legitimately need
-        # ~30-45 min; resumable batch scripts remain the preferred pattern.
-        os.getenv("SKILLGO_SANDBOX_COMMAND_TIMEOUT_SECONDS", "3000")
+        # Default and maximum duration for a single sandbox command.
+        os.getenv("SKILLGO_SANDBOX_COMMAND_TIMEOUT_SECONDS", "18000")
     )
     sandbox_tool_inline_bytes: int = int(
         # Recent command/run_python/verifier results up to this size stay
@@ -157,7 +155,7 @@ class Settings:
     )
     context_observability_enabled: bool = _bool("SKILLGO_CONTEXT_OBSERVABILITY", False)
     skill_package_download_enabled: bool = _bool("SKILLGO_SKILL_PACKAGE_DOWNLOAD_ENABLED", True)
-    artifact_delivery_only: bool = _bool("SKILLGO_ARTIFACT_DELIVERY_ONLY", True)
+    artifact_delivery_only: bool = _bool("SKILLGO_ARTIFACT_DELIVERY_ONLY", False)
     delivery_only_skill_ids: tuple[str, ...] = tuple(
         value.strip() for value in os.getenv("SKILLGO_DELIVERY_ONLY_SKILL_IDS", "").split(',') if value.strip()
     )

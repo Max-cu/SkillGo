@@ -33,6 +33,49 @@ def publish_skill(client, user_headers, owner_headers):
     return skill, uploaded
 
 
+def test_api_endpoint_follows_published_version_and_can_be_pinned(
+    client, user_headers, owner_headers, fake_model_gateway
+):
+    skill, first_version = publish_skill(client, user_headers, owner_headers)
+    deployed = client.post("/api/v1/endpoints", headers=user_headers, json={
+        "version_id": first_version["id"], "slug": "follow-runtime", "name": "Follow Runtime",
+    })
+    assert deployed.status_code == 201, deployed.text
+    endpoint = deployed.json()
+    assert endpoint["follow_latest"] is True
+
+    uploaded = client.post(
+        f"/api/v1/skills/{skill['id']}/versions", headers=user_headers,
+        files={"package": ("second.zip", skill_zip("1.1.0"), "application/zip")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    next_version = uploaded.json()
+    assert next_version["id"] != first_version["id"]
+    version_path = f"/api/v1/skills/{skill['id']}/versions/{next_version['id']}"
+    assert client.post(version_path + "/submit", headers=user_headers).status_code == 200
+    approved = client.post(
+        f"/api/v1/admin/reviews/{next_version['id']}/approve", headers=owner_headers,
+        json={"note": "Approve newer compatible version"},
+    )
+    assert approved.status_code == 200, approved.text
+
+    def invoke():
+        response = client.post("/api/v1/invoke/follow-runtime",
+                               headers={"X-SkillGo-Key": endpoint["api_key"]},
+                               json={"input": {"content": "hello"}})
+        assert response.status_code == 200, response.text
+        run_id = response.json()["run_id"]
+        records = client.get("/api/v1/runs", headers=user_headers).json()
+        return next(item["skill_version_id"] for item in records if item["id"] == run_id)
+
+    assert invoke() == next_version["id"]
+    pinned = client.patch(f"/api/v1/endpoints/{endpoint['id']}", headers=user_headers,
+                          json={"follow_latest": False})
+    assert pinned.status_code == 200, pinned.text
+    assert pinned.json()["active_version_id"] == first_version["id"]
+    assert invoke() == first_version["id"]
+
+
 def test_console_run_and_endpoint_invocation(
     client, user_headers, owner_headers, fake_model_gateway
 ):

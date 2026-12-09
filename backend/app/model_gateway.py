@@ -4,6 +4,7 @@ import base64
 import json
 import re
 import time
+from copy import copy
 from dataclasses import dataclass, replace, field
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
@@ -11,6 +12,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import settings
+from .sandbox_tool_registry import TOOL_NAMES
 from .model_adapter import (
     request_options,
     post_json,
@@ -25,6 +27,61 @@ class ModelGatewayError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.details = details
+        self.model_requests: list[dict] = []
+
+
+class _ReplyFormatError(ValueError):
+    """A diagnostic safe to persist. Use fixed descriptions, never response text."""
+
+
+def _format_diagnostic(exc: Exception) -> str:
+    if isinstance(exc, _ReplyFormatError):
+        return str(exc)
+    if isinstance(exc, json.JSONDecodeError):
+        return f"Invalid JSON at line {exc.lineno}, column {exc.colno}"
+    return "Invalid model response structure"
+
+
+async def _post_model_reply(connection: ModelConnection, url: str, *, headers: dict, body: dict,
+                            mode: str, requests: list[dict] | None) -> httpx.Response:
+    if requests is None:
+        return await post_json(connection, url, headers=headers, body=body)
+
+    # One entry per model request, including the time spent on transport retries.
+    record = {"mode": mode}
+    requests.append(record)
+    started = time.perf_counter()
+    try:
+        response = await post_json(connection, url, headers=headers, body=body)
+    except httpx.HTTPStatusError as exc:
+        record.update(outcome="http_error", http_status=exc.response.status_code)
+        raise
+    except httpx.HTTPError as exc:
+        record.update(outcome="transport_error", error=type(exc).__name__)
+        raise
+    finally:
+        record["duration_ms"] = round((time.perf_counter() - started) * 1000)
+    record.update(http_status=response.status_code, outcome="accepted")
+    transport = response.extensions.get("model_transport") or {}
+    for key, field in (("attempts", "transport_attempts"), ("first_chunk_ms", "first_chunk_ms")):
+        if type(transport.get(key)) is int:
+            record[field] = transport[key]
+    return response
+
+
+def _completion_payload(response: httpx.Response, requests: list[dict] | None) -> dict:
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise _ReplyFormatError("Model response must be an object")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise _ReplyFormatError("Model response has no completion choice")
+    if not isinstance(choices[0].get("message"), dict):
+        raise _ReplyFormatError("Model response has no completion message")
+    finish = choices[0].get("finish_reason")
+    if requests is not None and finish in ("stop", "length", "tool_calls", "content_filter", "function_call"):
+        requests[-1]["finish_reason"] = finish
+    return payload
 
 
 def _model_http_error(exc: httpx.HTTPStatusError, connection: ModelConnection) -> ModelGatewayError:
@@ -113,6 +170,8 @@ class ModelResult:
     tool_call_id: str | None = None
     tool_calls: tuple[AgentToolCall, ...] = ()
     transport_stats: dict[str, Any] | None = None
+    model_requests: tuple[dict, ...] = ()
+    action_feedback: str | None = None
 
 
 @dataclass(frozen=True)
@@ -199,6 +258,32 @@ def environment_model_connection() -> ModelConnection:
         capabilities=("chat",),
         default_capabilities=("chat",),
     )
+
+
+COMMAND_TIMEOUT_PARAMETER = {
+    "type": "integer",
+    **({"minimum": 1, "maximum": settings.sandbox_command_timeout_seconds}
+       if settings.sandbox_command_timeout_seconds > 0 else {"minimum": 0}),
+    "description": (
+        ("No platform command deadline. Set timeout_seconds=0 for unlimited execution. "
+         "A positive value opts into a deadline for this call. "
+         if settings.sandbox_command_timeout_seconds <= 0 else
+        f"Wall-clock limit for this single command, "
+        f"1-{settings.sandbox_command_timeout_seconds} seconds; "
+        f"when omitted the platform applies {settings.sandbox_command_timeout_seconds}. ")
+        +
+        "When the command runs a "
+        "Skill script that declares its own budget (for example --budget 240), "
+        "use the platform default or allow at least budget + 30 within the limit. At the deadline the process is stopped "
+        "but the sandbox and /workspace (including saved batch progress) are "
+        "preserved, so resume the script from its saved state instead of "
+        "restarting it. For long per-file batches use the script's concurrency "
+        "flag (for example --workers). "
+        + ("Work needing more than the platform limit must be split into smaller resumable calls."
+           if settings.sandbox_command_timeout_seconds > 0 else
+           "Long commands may continue without a platform deadline.")
+    ),
+}
 
 
 SANDBOX_AGENT_TOOLS: list[dict[str, Any]] = [
@@ -444,33 +529,10 @@ SANDBOX_AGENT_TOOLS: list[dict[str, Any]] = [
                         "description": "Executable and arguments as separate strings.",
                     },
                     "cwd": {"type": "string", "description": "Absolute working directory under /workspace."},
-                    "timeout_seconds": {
-                        "type": "integer",
-                        **({"minimum": 1, "maximum": settings.sandbox_command_timeout_seconds}
-                           if settings.sandbox_command_timeout_seconds > 0 else {"minimum": 0}),
-                        "description": (
-                            ("No platform command deadline. Set timeout_seconds=0 for unlimited execution. "
-                             "A positive value opts into a deadline for this call. "
-                             if settings.sandbox_command_timeout_seconds <= 0 else
-                            f"Wall-clock limit for this single command, "
-                            f"1-{settings.sandbox_command_timeout_seconds} seconds; "
-                            f"when omitted the platform applies {settings.sandbox_command_timeout_seconds}. ")
-                            +
-                            "When the command runs a "
-                            "Skill script that declares its own budget (for example --budget 240), "
-                            "set this value to budget + 30. At the deadline the process is stopped "
-                            "but the sandbox and /workspace (including saved batch progress) are "
-                            "preserved, so resume the script from its saved state instead of "
-                            "restarting it. For long per-file batches use the script's concurrency "
-                            "flag (for example --workers). "
-                            + ("Work needing more than the platform limit must be split into smaller resumable calls."
-                               if settings.sandbox_command_timeout_seconds > 0 else
-                               "Long commands may continue without a platform deadline.")
-                        ),
-                    },
+                    "timeout_seconds": COMMAND_TIMEOUT_PARAMETER,
                     "reason": {"type": "string", "description": "Short progress description."},
                 },
-                "required": ["argv", "cwd", "timeout_seconds", "reason"],
+                "required": ["argv", "cwd", "reason"],
                 "additionalProperties": False,
             },
         },
@@ -503,19 +565,7 @@ SANDBOX_AGENT_TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Working directory under an approved Skill root or /workspace.",
                     },
-                    "timeout_seconds": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 600,
-                        "description": (
-                            f"Wall-clock limit for this single execution, 1-600 seconds; when "
-                            f"omitted the platform applies {settings.sandbox_command_timeout_seconds}. "
-                            "Raise it for long batch processing "
-                            "(rendering, OCR, large-file transforms). At the deadline the process "
-                            "is stopped but the sandbox and /workspace, including saved progress, "
-                            "are preserved; resume from that state rather than restarting."
-                        ),
-                    },
+                    "timeout_seconds": COMMAND_TIMEOUT_PARAMETER,
                     "reason": {"type": "string", "description": "Short progress description."},
                 },
                 "required": ["code", "reason"],
@@ -586,6 +636,12 @@ class OpenAICompatibleGateway:
         self.connection = connection or environment_model_connection()
         self.connections = connections or {}
         self._native_tools_available = self.connection.native_tools
+        self.agent_tools = SANDBOX_AGENT_TOOLS
+
+    def without_plan_tool(self) -> "OpenAICompatibleGateway":
+        gateway = copy(self)
+        gateway.agent_tools = [tool for tool in self.agent_tools if tool["function"]["name"] != "update_plan"]
+        return gateway
 
     @property
     def model_name(self) -> str | None:
@@ -1046,6 +1102,7 @@ class OpenAICompatibleGateway:
         *,
         messages: list[dict[str, Any]],
         not_configured_message: str,
+        model_requests: list[dict] | None = None,
     ) -> ModelResult:
         if not self.configured or not self.connection.model_name:
             raise ModelGatewayError("MODEL_NOT_CONFIGURED", not_configured_message)
@@ -1071,23 +1128,26 @@ class OpenAICompatibleGateway:
                 body["response_format"] = {"type": "json_object"}
 
             try:
-                response = await post_json(self.connection, self._chat_completions_url(), headers=headers, body=body)
+                response = await _post_model_reply(self.connection, self._chat_completions_url(),
+                    headers=headers, body=body, mode="compatibility_json", requests=model_requests)
             except httpx.HTTPStatusError as exc:
                 raise _model_http_error(exc, self.connection) from exc
             except httpx.HTTPError as exc:
                 raise _transport_error(exc, self.connection.timeout_seconds) from exc
 
             try:
-                payload = response.json()
+                payload = _completion_payload(response, model_requests)
                 usage = payload.get("usage")
                 if isinstance(usage, dict):
                     _merge_usage(total_usage, usage)
                 content = payload["choices"][0]["message"]["content"]
                 if not isinstance(content, str):
-                    raise TypeError("message content is not text")
+                    raise _ReplyFormatError("Message content is not text")
                 output = _parse_json_object(content)
             except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 invalid_output = exc
+                if model_requests is not None:
+                    model_requests[-1].update(outcome="invalid_reply", reason=_format_diagnostic(exc))
                 if attempt == 0 and isinstance(content, str):
                     request_messages = [
                         *messages,
@@ -1110,6 +1170,7 @@ class OpenAICompatibleGateway:
                 output=output,
                 model_name=model_name if isinstance(model_name, str) else self.connection.model_name,
                 token_usage=total_usage,
+                transport_stats=response.extensions.get("model_transport") if model_requests is not None else None,
             )
 
         raise ModelGatewayError(
@@ -1315,20 +1376,38 @@ Never invent an id and never return prose or Markdown."""
 
     async def agent_step(self, *, messages: list[dict[str, Any]]) -> ModelResult:
         """Return one validated native tool call, with legacy JSON as a compatibility fallback."""
-        if self._native_tools_available:
-            try:
-                return await self._request_tool_action(messages=messages)
-            except ModelGatewayError as exc:
-                if exc.code not in {"MODEL_TOOL_CALL_UNSUPPORTED", "MODEL_TOOL_CALL_INVALID"}:
-                    raise
-                if exc.code == "MODEL_TOOL_CALL_UNSUPPORTED":
-                    self._native_tools_available = False
-        return await self._request_json(
-            messages=compatibility_messages(messages),
-            not_configured_message="Configure the private model before running a sandbox workflow",
-        )
+        requests: list[dict] = []
+        try:
+            if self._native_tools_available:
+                try:
+                    result = await self._request_tool_action(messages=messages, model_requests=requests)
+                except ModelGatewayError as exc:
+                    if exc.code not in {"MODEL_TOOL_CALL_UNSUPPORTED", "MODEL_TOOL_CALL_INVALID"}:
+                        raise
+                    if exc.code == "MODEL_TOOL_CALL_UNSUPPORTED":
+                        self._native_tools_available = False
+                        requests[-1]["reason"] = "Endpoint does not support native tools"
+                else:
+                    return replace(result, model_requests=tuple(requests))
+            result = await self._request_json(
+                messages=compatibility_messages(messages), model_requests=requests,
+                not_configured_message="Configure the private model before running a sandbox workflow",
+            )
+        except ModelGatewayError as exc:
+            exc.model_requests = requests
+            raise
+        name = result.output.get("action")
+        feedback = None
+        if not isinstance(name, str) or not name.strip():
+            feedback = "The JSON reply must include a non-empty top-level string field named 'action'."
+        elif name not in TOOL_NAMES:
+            feedback = "The top-level 'action' must name one of the available sandbox tools."
+        if feedback:
+            requests[-1].update(outcome="invalid_reply", reason=feedback)
+        return replace(result, model_requests=tuple(requests), action_feedback=feedback)
 
-    async def _request_tool_action(self, *, messages: list[dict[str, Any]]) -> ModelResult:
+    async def _request_tool_action(self, *, messages: list[dict[str, Any]],
+                                   model_requests: list[dict] | None = None) -> ModelResult:
         if not self.configured or not self.connection.model_name:
             raise ModelGatewayError(
                 "MODEL_NOT_CONFIGURED",
@@ -1346,7 +1425,7 @@ Never invent an id and never return prose or Markdown."""
             body: dict[str, Any] = {
                 "model": self.connection.model_name,
                 "messages": request_messages,
-                "tools": SANDBOX_AGENT_TOOLS,
+                "tools": self.agent_tools,
                 # Some reasoning-enabled providers support native tools but reject
                 # tool_choice="required". The coordinator prompt still requires
                 # one or more tools per turn, and malformed/prose responses get one
@@ -1355,7 +1434,8 @@ Never invent an id and never return prose or Markdown."""
                 **request_options(self.connection, attempt=attempt),
             }
             try:
-                response = await post_json(self.connection, self._chat_completions_url(), headers=headers, body=body)
+                response = await _post_model_reply(self.connection, self._chat_completions_url(),
+                    headers=headers, body=body, mode="native_tools", requests=model_requests)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in {400, 422} and any(token in exc.response.text.lower() for token in ('tools is not supported', 'tool_choice is not supported', 'unsupported tools', 'does not support tools', 'unknown parameter: tools')):
                     raise ModelGatewayError(
@@ -1366,26 +1446,29 @@ Never invent an id and never return prose or Markdown."""
             except httpx.HTTPError as exc:
                 raise _transport_error(exc, self.connection.timeout_seconds) from exc
 
+            output_truncated = False
             try:
-                payload = response.json()
+                payload = _completion_payload(response, model_requests)
+                output_truncated = payload["choices"][0].get("finish_reason") == "length"
                 usage = payload.get("usage")
                 if isinstance(usage, dict):
                     _merge_usage(total_usage, usage)
                 tool_calls, assistant_message = _parse_agent_tool_response(payload)
             except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 invalid_output = exc
+                reason = _format_diagnostic(exc)
+                if model_requests is not None:
+                    model_requests[-1].update(outcome="invalid_reply", reason=reason)
                 if attempt == 0:
+                    length_hint = " The response hit the output limit." if output_truncated else ""
                     request_messages = [
                         *messages,
                         {
                             "role": "user",
                             "content": (
-                                "Native function arguments must be one complete JSON object: escape "
-                                "quotes, include no trailing text, and preserve the full outer object. "
-                                "Call one or more provided functions now. Do not answer in prose. "
-                                "Batch independent reads when useful, preserve dependency order, and call "
-                                "finish by itself only after all work is complete; call block by itself when "
-                                "failed tool evidence proves the requested outcome is impossible in this run."
+                                f"Previous response rejected: {reason}.{length_hint} "
+                                "No tools from that response were executed. "
+                                "Send the intended native tool calls with one complete JSON object per call."
                             ),
                         },
                     ]
@@ -1492,7 +1575,7 @@ def _parse_json_object(content: str) -> dict:
                 return candidate
         raise initial_error
     if not isinstance(parsed, dict):
-        raise ValueError("model output must be an object")
+        raise _ReplyFormatError("model output must be an object")
     return parsed
 
 
@@ -1507,43 +1590,52 @@ def _parse_agent_tool_response(
     """
     message = payload["choices"][0]["message"]
     if not isinstance(message, dict):
-        raise TypeError("model message must be an object")
+        raise _ReplyFormatError("model message must be an object")
     tool_calls = message.get("tool_calls")
     if not isinstance(tool_calls, list) or not tool_calls:
-        # A few OpenAI-compatible providers ignore tool_choice but still return
-        # the legacy JSON action in content. Accept that as a compatibility path.
         content = message.get("content")
         if isinstance(content, str) and content.strip():
-            action = _parse_json_object(content)
-            action_name = action.get("action")
-            if not isinstance(action_name, str) or not action_name:
-                raise ValueError("legacy tool response has no action")
-            raise ValueError("provider returned content instead of a native tool call")
-        raise ValueError("model must return at least one tool call")
+            raise _ReplyFormatError("provider returned text instead of a native tool call")
+        raise _ReplyFormatError("model must return at least one tool call")
     if len(tool_calls) > 8:
-        raise ValueError("model returned too many tool calls in one turn")
+        raise _ReplyFormatError("model returned too many tool calls in one turn")
 
     allowed_names = {item["function"]["name"] for item in SANDBOX_AGENT_TOOLS}
     parsed_calls: list[AgentToolCall] = []
-    for tool_call in tool_calls:
+    for position, tool_call in enumerate(tool_calls, start=1):
         if not isinstance(tool_call, dict):
-            raise TypeError("tool call must be an object")
+            raise _ReplyFormatError("tool call must be an object")
         tool_call_id = tool_call.get("id")
         function = tool_call.get("function")
         if not isinstance(tool_call_id, str) or not tool_call_id:
-            raise ValueError("tool call id is missing")
+            raise _ReplyFormatError("tool call id is missing")
         if not isinstance(function, dict):
-            raise TypeError("tool call function must be an object")
+            raise _ReplyFormatError("tool call function must be an object")
         name = function.get("name")
         arguments = function.get("arguments")
         if not isinstance(name, str) or name not in allowed_names:
-            raise ValueError(f"unknown tool call: {name}")
+            raise _ReplyFormatError("native function name is missing or unrecognized")
+        call_label = f"call {position} ({name})"
         if not isinstance(arguments, str):
-            raise TypeError("tool call arguments must be JSON text")
+            raise _ReplyFormatError(f"{call_label}: tool call arguments must be JSON text")
         # Native arguments are a wire-format object, not a prose answer. Never
         # salvage a nested object or accept trailing tokens: the original string
         # is retained in history and sent back to the provider on the next turn.
-        parsed_arguments = _parse_tool_arguments(arguments)
+        try:
+            parsed_arguments = _parse_tool_arguments(arguments)
+        except json.JSONDecodeError as exc:
+            # Only include known parser descriptions, never arbitrary provider text.
+            detail = f": {exc.msg}" if exc.msg in {
+                "Extra data", "Expecting value", "Expecting ',' delimiter",
+                "Expecting ':' delimiter", "Expecting property name enclosed in double quotes",
+                "Unterminated string starting at", "Invalid \\escape",
+            } else ""
+            raise _ReplyFormatError(
+                f"{call_label}: Invalid native tool arguments JSON at line {exc.lineno}, "
+                f"column {exc.colno}{detail}"
+            ) from exc
+        except _ReplyFormatError as exc:
+            raise _ReplyFormatError(f"{call_label}: {exc}") from exc
         parsed_calls.append(
             AgentToolCall(
                 id=tool_call_id,
@@ -1553,9 +1645,9 @@ def _parse_agent_tool_response(
     if len(parsed_calls) > 1:
         terminal_actions = {call.action.get("action") for call in parsed_calls}
         if "finish" in terminal_actions:
-            raise ValueError("finish must be the only tool call in its turn")
+            raise _ReplyFormatError("finish must be the only tool call in its turn")
         if "block" in terminal_actions:
-            raise ValueError("block must be the only tool call in its turn")
+            raise _ReplyFormatError("block must be the only tool call in its turn")
 
     assistant_message: dict[str, Any] = {
         "role": "assistant",
@@ -1565,7 +1657,7 @@ def _parse_agent_tool_response(
     if "reasoning_content" in message:
         reasoning_content = message.get("reasoning_content")
         if reasoning_content is not None and not isinstance(reasoning_content, str):
-            raise TypeError("reasoning_content must be text or null")
+            raise _ReplyFormatError("reasoning_content must be text or null")
         assistant_message["reasoning_content"] = reasoning_content
     return parsed_calls, assistant_message
 
@@ -1575,16 +1667,16 @@ def _parse_tool_arguments(arguments: str) -> dict[str, Any]:
         result = {}
         for key, value in pairs:
             if key in result:
-                raise ValueError("native tool arguments contain duplicate object keys")
+                raise _ReplyFormatError("native tool arguments contain duplicate object keys")
             result[key] = value
         return result
 
     def invalid_constant(value):
-        raise ValueError("native tool arguments contain a non-JSON numeric constant")
+        raise _ReplyFormatError("native tool arguments contain a non-JSON numeric constant")
 
     parsed = json.loads(arguments, object_pairs_hook=object_pairs, parse_constant=invalid_constant)
     if not isinstance(parsed, dict):
-        raise ValueError("native tool arguments must be a JSON object")
+        raise _ReplyFormatError("native tool arguments must be a JSON object")
     return parsed
 
 

@@ -54,7 +54,7 @@ from ..schemas import (
     RunRead,
 )
 from ..security import generate_endpoint_key, verify_endpoint_key
-from ..services import add_audit, endpoint_read, run_read
+from ..services import add_audit, endpoint_read, resolve_endpoint_version, run_read
 from ..workspace_service import workspace_context
 
 
@@ -257,6 +257,7 @@ def create_endpoint(
         skill_version_id=version.id,
         slug=payload.slug,
         name=payload.name,
+        follow_latest=payload.follow_latest,
         api_key_prefix=prefix,
         api_key_hash=key_hash,
     )
@@ -268,22 +269,25 @@ def create_endpoint(
         action="endpoint.create",
         resource_type="endpoint",
         resource_id=endpoint.id,
-        details={"slug": endpoint.slug, "version_id": version.id},
+        details={"slug": endpoint.slug, "version_id": version.id, "follow_latest": endpoint.follow_latest},
     )
     db.commit()
     db.refresh(endpoint)
-    return EndpointCreated(**endpoint_read(endpoint).model_dump(), api_key=api_key)
+    return EndpointCreated(**endpoint_read(db, endpoint).model_dump(), api_key=api_key)
 
 
 @router.get("/endpoints", response_model=list[EndpointRead])
 def list_endpoints(
-    user: User = Depends(current_user), db: Session = Depends(get_db)
+    skill_id: str | None = None,
+    user: User = Depends(current_user), db: Session = Depends(get_db),
 ) -> list[EndpointRead]:
     statement = select(Endpoint).where(Endpoint.owner_id == user.id)
     if user.role in (Role.ADMIN, Role.SUPER_ADMIN):
         statement = select(Endpoint)
+    if skill_id is not None:
+        statement = statement.where(Endpoint.skill_id == skill_id)
     endpoints = db.scalars(statement.order_by(Endpoint.created_at.desc())).all()
-    return [endpoint_read(item) for item in endpoints]
+    return [endpoint_read(db, item) for item in endpoints]
 
 
 @router.patch("/endpoints/{endpoint_id}", response_model=EndpointRead)
@@ -298,18 +302,23 @@ def update_endpoint(
         endpoint.owner_id != user.id and user.role not in (Role.ADMIN, Role.SUPER_ADMIN)
     ):
         raise HTTPException(status_code=404, detail="Endpoint not found")
-    endpoint.is_active = payload.is_active
+    if payload.is_active is None and payload.follow_latest is None:
+        raise HTTPException(status_code=422, detail="Provide is_active or follow_latest")
+    if payload.is_active is not None:
+        endpoint.is_active = payload.is_active
+    if payload.follow_latest is not None:
+        endpoint.follow_latest = payload.follow_latest
     add_audit(
         db,
         actor=user,
-        action="endpoint.status",
+        action="endpoint.status" if payload.is_active is not None else "endpoint.version_policy",
         resource_type="endpoint",
         resource_id=endpoint.id,
-        details={"is_active": endpoint.is_active},
+        details={"is_active": endpoint.is_active, "follow_latest": endpoint.follow_latest},
     )
     db.commit()
     db.refresh(endpoint)
-    return endpoint_read(endpoint)
+    return endpoint_read(db, endpoint)
 
 
 @router.post("/endpoints/{endpoint_id}/rotate-key", response_model=EndpointCreated)
@@ -335,7 +344,7 @@ def rotate_endpoint_key(
     )
     db.commit()
     db.refresh(endpoint)
-    return EndpointCreated(**endpoint_read(endpoint).model_dump(), api_key=api_key)
+    return EndpointCreated(**endpoint_read(db, endpoint).model_dump(), api_key=api_key)
 
 
 @router.post("/invoke/{endpoint_slug}", response_model=InvokeResponse)
@@ -353,8 +362,7 @@ async def invoke_endpoint(
         raise HTTPException(status_code=404, detail="Endpoint not found")
     if not endpoint_key or not verify_endpoint_key(endpoint_key, endpoint.api_key_hash):
         raise HTTPException(status_code=401, detail="Invalid endpoint key")
-    version = endpoint.skill_version
-    runtime_profile = version_runtime_profile(version)
+    runtime_profile = version_runtime_profile(endpoint.skill_version)
     if runtime_profile["execution_mode"] != "instruction_only":
         raise HTTPException(
             status_code=409,
@@ -362,6 +370,12 @@ async def invoke_endpoint(
                 "code": "ASYNC_WORKFLOW_REQUIRED",
                 "message": "This Skill must be invoked through the workflow jobs API",
             },
+        )
+    version = resolve_endpoint_version(db, endpoint, runtime_profile)
+    if version is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "NO_ACTIVE_SKILL_VERSION", "message": "No compatible published Skill version is runnable"},
         )
     try:
         validate_input(version, payload.input)
