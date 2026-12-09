@@ -16,7 +16,7 @@ from ..attachment_analysis import (
     run_attachment_analyses,
 )
 from ..config import settings
-from ..attachment_requests import parse_existing_file_ids
+from ..attachment_requests import MAX_REQUEST_ATTACHMENTS, parse_existing_file_ids
 from ..database import get_db
 from ..deps import current_user
 from ..execution_runtime import complete_run, create_conversation_run, fail_run
@@ -41,7 +41,6 @@ from ..workspace_service import (
 
 
 router = APIRouter(tags=["agent-workspace"])
-MAX_MESSAGE_FILES = 5
 WORKFLOW_HISTORY_TAG = "[SkillGo 已验证的 Skill 执行记录]"
 GENERAL_AGENT_SYSTEM_PROMPT = (
     "你是 SkillGo 工作台中的通用 Agent。当前消息没有显式选择 Skill 时，直接进行自然语言对话，"
@@ -83,8 +82,8 @@ async def _resolve_message_files(
 ) -> list[ResolvedMessageFile]:
     incoming = ([legacy_file] if legacy_file is not None else []) + list(uploads or [])
     existing_ids = parse_existing_file_ids(existing_file_ids)
-    if len(incoming) + len(existing_ids) > MAX_MESSAGE_FILES:
-        raise HTTPException(status_code=422, detail=f"每条消息最多添加 {MAX_MESSAGE_FILES} 个附件")
+    if len(incoming) + len(existing_ids) > MAX_REQUEST_ATTACHMENTS:
+        raise HTTPException(status_code=422, detail=f"每条消息最多添加 {MAX_REQUEST_ATTACHMENTS} 个附件")
 
     # Phase 1: read every upload and decide whether it needs model analysis.
     # Model calls are deferred so all OCR/vision requests can run concurrently
@@ -92,6 +91,8 @@ async def _resolve_message_files(
     specs: list[dict] = []
     analysis_jobs = []
     for upload in incoming:
+        if upload.size is not None and upload.size > settings.workspace_max_file_bytes:
+            raise HTTPException(status_code=422, detail="附件超过平台大小限制")
         data = await upload.read(settings.workspace_max_file_bytes + 1)
         if not data or len(data) > settings.workspace_max_file_bytes:
             raise HTTPException(status_code=422, detail="附件为空或超过平台大小限制")

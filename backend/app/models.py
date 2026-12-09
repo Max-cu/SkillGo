@@ -171,11 +171,7 @@ class SkillVersion(TimestampMixin, Base):
             return {"status": "legacy", "capabilities": [], "message": "Uses platform runtime preflight"}
         env = binding.environment
         return {"status": env.status, "digest": env.digest, "capabilities": env.spec.get("capabilities", []),
-                "message": env.error_message, "analysis": binding.analysis,
-                "layout": env.spec.get("layout", "legacy"),
-                "base_image": env.spec.get("base_image"), "image_id": env.image_id,
-                "python_packages": [{"name": p["name"], "version": p["version"]}
-                                    for p in (env.inventory or {}).get("python_lock", [])]}
+                "message": env.error_message, "analysis": binding.analysis}
 
     @property
     def skill_name(self) -> str:
@@ -383,6 +379,7 @@ class Endpoint(TimestampMixin, Base):
     slug: Mapped[str] = mapped_column(String(100), unique=True, index=True)
     name: Mapped[str] = mapped_column(String(160))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    follow_latest: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     api_key_prefix: Mapped[str] = mapped_column(String(16))
     api_key_hash: Mapped[str] = mapped_column(String(64))
 
@@ -715,9 +712,8 @@ class JobStep(Base):
 class JobEvent(Base):
     """Append-only, user-visible execution events for the Agent timeline.
 
-    Events contain operational summaries and bounded, redacted excerpts from
-    failed tools. Hidden model reasoning and full command transcripts are not
-    persisted here.
+    Events deliberately contain operational summaries only. Hidden model
+    reasoning, uploaded file contents, and command output are not persisted.
     """
 
     __tablename__ = "job_events"

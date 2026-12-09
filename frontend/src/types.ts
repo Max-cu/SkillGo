@@ -357,6 +357,9 @@ export interface Endpoint {
   skill_version_id: string;
   skill_name: string;
   version: string;
+  follow_latest: boolean;
+  active_version_id: string | null;
+  active_version: string | null;
   slug: string;
   name: string;
   is_active: boolean;

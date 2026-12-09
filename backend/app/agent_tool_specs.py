@@ -71,11 +71,19 @@ def extend_tools(tools: list[dict]) -> None:
     verifier['parameters']['properties']['artifacts'] = {
         'type':'array','minItems':1,'maxItems':50,'items':{'type':'string','maxLength':1024},
         'description':'Exact deliverable paths inside /workspace, including Skill exports. The platform collects these before verification and returns canonical delivery paths.'}
-    verifier['description'] = ('Run the final read-only verifier. stdout must be exactly JSON with checks: '
+    verifier['parameters']['properties']['expected_slide_count'] = {
+        'type': 'integer', 'minimum': 1,
+        'description': 'Exact requested slide count for a single PPTX. Omit when no exact count is required.',
+    }
+    verifier['parameters']['required'] = ['reason']
+    verifier['description'] = (
+        'For a PPTX-only delivery, pass the exact PPTX paths and the requested slide count for a single deck when known. '
+        'The platform checks PPTX integrity and slide count directly. Omit argv and finish with the same paths after success. '
+        'For other deliveries, pass argv for the final read-only verifier. Its stdout must be exactly JSON with checks: '
         '[{requirement_id:"r1",passed:true,observed:"actual value"}]. Cover every success_criteria as r1, r2, etc. '
         'The platform checks exit code and unchanged artifacts, automatically records successful validation, and returns verification_id and validation_recorded. Do not call record_validation after success. '
         'Include artifacts with the original export paths; the platform collects them before running the verifier. Original sources and collected bytes must remain unchanged. Finish with those same declared paths; do not make manual delivery copies. '
-        'Reuse a suitable existing Skill verifier. For short checks, pass python3 -c and the code directly in argv (each argument must fit 4096 characters); use write_file only for a longer program.')
+        'For non-PPTX checks, reuse a suitable Skill verifier. For short checks, pass python3 -c and the code directly in argv (each argument must fit 4096 characters); use write_file only for a longer program.')
     tools.append({'type': 'function', 'function': verifier})
     fixed = deepcopy(by_name['read_skill'])
     fixed['name'] = 'run_fixed_skill'

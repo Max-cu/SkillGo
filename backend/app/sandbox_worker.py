@@ -520,7 +520,7 @@ async def execute_sandbox_job(
                 if actual_image != prepared_image:
                     raise SandboxRuntimeError('SANDBOX_ENVIRONMENT_MISMATCH', 'Prepared image identity changed')
             input_files = {
-                f"input/{item.filename}": storage.read(item.storage_path)
+                f"input/{item.filename}": storage.read_path(item.storage_path)
                 for item in job.input_files
             }
             # Network access is an administrator-controlled, version-level
@@ -548,7 +548,7 @@ async def execute_sandbox_job(
                 # loaded lazily only when a restore actually happens.
                 async def _provision_inputs(target) -> None:
                     files = await asyncio.to_thread(lambda: {
-                        f"input/{item.filename}": storage.read(item.storage_path)
+                        f"input/{item.filename}": storage.read_path(item.storage_path)
                         for item in job.input_files
                     })
                     await asyncio.to_thread(target.put_files, files)

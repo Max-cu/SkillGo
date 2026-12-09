@@ -68,7 +68,7 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
          f"are {settings.sandbox_command_timeout_seconds} seconds; "
          if settings.sandbox_command_timeout_seconds > 0 else
          "- Commands have no platform wall-clock deadline. Set command timeout_seconds=0 for unlimited execution. ")
-        + "run_python accepts up to 600. "
+        + "The same command budget applies to run_python and run_verifier. "
         "For a script with --budget 240, allow budget + 30 where the hard limit permits. Use --workers "
         "when the script supports independent I/O work. A normal command deadline stops the command "
         "without destroying the sandbox; resume saved progress rather than rerunning the whole batch. "
@@ -117,25 +117,24 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
 
     planning = (
         "Administrator-selected Skill flow mode: follow the complete approved workflow directly. "
-        "Planning is optional: use update_plan only when coordination or recovery needs it, not to "
-        "restate the Skill or user choices. No separate plan is required before tools. "
-        "If a plan is useful, apply the following outline format."
+        "Start with the first applicable Skill step and continue using its commands and checks."
         if skill_flow else
         "Inspect inputs, then call update_plan before producing files or running a Skill entrypoint. "
         "Read/list calls and up to three command/run_python input inspections are allowed before the plan."
     )
-    planning += (
-        " Create 2-8 cohesive steps, initially pending, with measurable success_criteria and a "
-        "validation_step_id referencing "
-        + ("an existing final Skill check or delivery stage; no additional framework verification stage is needed. "
-           if delivery_only else "the final verification stage (an existing final Skill stage may be used). ")
-        + "The plan is an outline, not a progress checklist: do not update statuses. Replan only when "
-        "workflow or requirements change, preserving prior success_criteria (r1, r2, etc.). "
-        "Include depends_on, input_refs, output_refs and relevant skill_index. Follow dependency order. "
-        "Use exact absolute workspace paths below /workspace. Resolve Skill-relative examples against that "
-        "selected Skill Root; use a directory for batches, not globs. Omitted dependency/file fields "
-        "on existing steps retain their values; use explicit arrays when changing them."
-    )
+    if not skill_flow:
+        planning += (
+            " Create 2-8 cohesive steps, initially pending, with measurable success_criteria and a "
+            "validation_step_id referencing "
+            + ("an existing final Skill check or delivery stage; no additional framework verification stage is needed. "
+               if delivery_only else "the final verification stage (an existing final Skill stage may be used). ")
+            + "The plan is an outline, not a progress checklist: do not update statuses. Replan only when "
+            "workflow or requirements change, preserving prior success_criteria (r1, r2, etc.). "
+            "Include depends_on, input_refs, output_refs and relevant skill_index. Follow dependency order. "
+            "Use exact absolute workspace paths below /workspace. Resolve Skill-relative examples against that "
+            "selected Skill Root; use a directory for batches, not globs. Omitted dependency/file fields "
+            "on existing steps retain their values; use explicit arrays when changing them."
+        )
     sections.append("Planning:\n" + planning)
 
     if any(context.get("fixed_execution") for context in contexts):
@@ -170,7 +169,12 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
         sections.append(
             "Full verification policy:\nAfter generation and Skill-required checks, use run_verifier "
             "with exact original artifact paths, including Skill exports. The platform collects them; "
-            "do not manually copy or create dummy files. Run one concentrated read-only verification "
+            "do not manually copy or create dummy files. "
+            "For PPTX-only delivery, complete the Skill's stage checks when their inputs exist. "
+            "Use run_skill_workflow when the approved stage catalog supplies the final export sequence. "
+            "After cleanup, pass only the final PPTX paths and expected_slide_count for one deck with an exact target. "
+            "The platform checks the PPTX structure and slide count. Omit argv, extra scripts, intermediate files and text checks. "
+            "For all other deliveries, run one concentrated read-only verification "
             "program, preferably the Skill verifier with a JSON wrapper when needed. Its stdout must be "
             'exactly JSON {"checks":[{"requirement_id":"r1","passed":true,"observed":"measured value"}]}. '
             "Cover every success criterion with actual expected/observed comparisons. A file that merely "
@@ -196,8 +200,8 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
         {"action": "read_files", "files": [{"path": primary_root + "/references/guide.md"}], "reason": "Read known references"},
         {"action": "write_file", "path": "/workspace/work/build.py", "content": "complete source", "reason": "Save script"},
         {"action": "write_json", "path": "/workspace/work/data.json", "data": {"items": []}, "reason": "Save structured data"},
-        {"action": "command", "argv": ["python3", "scripts/build.py"], "cwd": primary_root, "timeout_seconds": 120, "reason": "Execute Skill"},
-        {"action": "run_python", "code": "complete Python source", "args": [], "cwd": primary_root, "timeout_seconds": 180, "reason": "Process inputs"},
+        {"action": "command", "argv": ["python3", "scripts/build.py"], "cwd": primary_root, "reason": "Execute Skill"},
+        {"action": "run_python", "code": "complete Python source", "args": [], "cwd": primary_root, "reason": "Process inputs"},
         {"action": "run_commands", "commands": [{"argv": ["python3", "scripts/check.py"], "cwd": primary_root}], "reason": "Run known commands"},
         {"action": "run_skill_workflow", "skill_index": 1, "workflow_id": "exact catalog ID", "reason": "Run ready workflow"},
         {"action": "inspect_image", "path": "/workspace/work/page.png", "question": "Check the requested layout"},
@@ -216,7 +220,8 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
     if any(context.get("fixed_execution") for context in contexts):
         examples.append({"action": "run_fixed_skill", "skill_index": 1, "reason": "Run approved entrypoint"})
     if not delivery_only:
-        examples.append({"action": "run_verifier", "artifacts": ["/workspace/output/report.docx"], "argv": ["python3", "/workspace/work/verify.py"], "cwd": "/workspace", "timeout_seconds": 120, "reason": "Verify current output"})
+        examples.append({"action": "run_verifier", "artifacts": ["/workspace/output/deck.pptx"], "reason": "Verify final PPTX"})
+        examples.append({"action": "run_verifier", "artifacts": ["/workspace/output/report.docx"], "argv": ["python3", "/workspace/work/verify.py"], "cwd": "/workspace", "reason": "Verify current output"})
     examples.extend([
         {"action": "block", "summary": "Why the goal cannot be achieved", "evidence": "real failed result", "reason": "Proven blocker"},
         {"action": "finish", "summary": "Truthful result and assumptions", "artifacts": ["/workspace/output/report.docx"]},

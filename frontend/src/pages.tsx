@@ -829,7 +829,7 @@ export function LegacyWorkflowPage() {
           <label className={`workflow-file-trigger ${busy ? "busy" : ""}`}>
             {busy ? <RotateCw className="spin-icon" /> : <UploadCloud />}
             <strong>{busy ? "任务正在执行…" : "上传文件并自动开始"}</strong>
-            <span>TXT、DOCX、XLSX、CSV、JSON，最大 200 MB</span>
+            <span>TXT、DOCX、XLSX、CSV、JSON，最大 1 GiB</span>
             <input type="file" disabled={busy} accept=".txt,.md,.csv,.json,.yaml,.yml,.docx,.xlsx" onChange={startFromFile} />
           </label>
         </> : <div className="runtime-block-message"><strong>{selectedVersion.runtime_block_reason}</strong><p>平台不会再调用大模型假装执行。Linux Worker 接入后，这个版本无需重新上传。</p></div>}
@@ -1091,7 +1091,7 @@ export function WorkflowPage() {
           <label className="agent-model-picker"><span>运行模型</span><select aria-label="选择运行模型" value={selectedModelName} disabled={busy || jobActive || !availableModels.configured} onChange={(event) => setSelectedModelName(event.target.value)}>{availableModels.models.map((modelName) => <option key={modelName} value={modelName}>{modelName}</option>)}</select></label>
           <label className={`agent-ocr-toggle workflow${ocrEnabled ? " active" : ""}`} title={availableModels.ocr_configured ? "同时使用 OCR 提取图片文字，再由视觉模型理解" : "请先在平台设置中配置 OCR 模型"}><input type="checkbox" checked={ocrEnabled} disabled={busy || jobActive || !availableModels.ocr_configured} onChange={(event) => setOcrEnabled(event.target.checked)} /><span className="agent-ocr-switch" aria-hidden="true"><i /></span><span className="agent-ocr-label">OCR 识别</span></label>
           <textarea ref={messageInputRef} aria-label="给 SkillGo Agent 发送消息" rows={3} maxLength={20000} value={messageText} disabled={busy || jobActive || !selectedVersion.runtime_runnable} onChange={(event) => { setMessageText(event.target.value); setError(""); }} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} placeholder={jobActive ? "当前任务正在独立沙箱中运行…" : `告诉 ${skill.name} 你想完成什么…`} />
-          <div><button className="agent-attach" type="button" title="添加附件" aria-label="添加附件" disabled={busy || jobActive || !selectedVersion.runtime_runnable} onClick={() => fileInputRef.current?.click()}><Paperclip /></button><input ref={fileInputRef} type="file" hidden accept=".txt,.md,.csv,.json,.yaml,.yml,.log,.html,.htm,.xml,.docx,.xlsx,.pdf,.png,.jpg,.jpeg,.webp" onChange={(event) => { const file = event.target.files?.[0] || null; if (file && file.size > 200 * 1024 * 1024) { event.target.value = ""; setAttachment(null); setError("附件不能超过 200 MB"); return; } setAttachment(file); if (file && file.name.toLocaleLowerCase().endsWith(".pdf") && availableModels.ocr_configured) setOcrEnabled(true); setError(""); }} /><span className="agent-composer-hint">支持 TXT、DOCX、XLSX、PDF、图片等文件 · 最大 200 MB</span><button type="submit" aria-label="发送并开始任务" disabled={(!messageText.trim() && !attachment) || busy || jobActive || !selectedVersion.runtime_runnable}>{busy ? <RotateCw className="spin-icon" /> : <SendHorizontal />}</button></div>
+          <div><button className="agent-attach" type="button" title="添加附件" aria-label="添加附件" disabled={busy || jobActive || !selectedVersion.runtime_runnable} onClick={() => fileInputRef.current?.click()}><Paperclip /></button><input ref={fileInputRef} type="file" hidden accept=".txt,.md,.csv,.json,.yaml,.yml,.log,.html,.htm,.xml,.docx,.xlsx,.pdf,.png,.jpg,.jpeg,.webp" onChange={(event) => { const file = event.target.files?.[0] || null; if (file && file.size > 1024 ** 3) { event.target.value = ""; setAttachment(null); setError("附件不能超过 1 GiB"); return; } setAttachment(file); if (file && file.name.toLocaleLowerCase().endsWith(".pdf") && availableModels.ocr_configured) setOcrEnabled(true); setError(""); }} /><span className="agent-composer-hint">支持 TXT、DOCX、XLSX、PDF、图片等文件 · 最大 1 GiB</span><button type="submit" aria-label="发送并开始任务" disabled={(!messageText.trim() && !attachment) || busy || jobActive || !selectedVersion.runtime_runnable}>{busy ? <RotateCw className="spin-icon" /> : <SendHorizontal />}</button></div>
         </form>
       </section>
     </div>
@@ -1428,6 +1428,8 @@ function fallbackCopyText(value: string) {
 export function EndpointsPage() {
   const { data: endpoints, setData, loading } = useLoad<Endpoint[]>("/endpoints", []);
   const [secret, setSecret] = useState<EndpointCreated | null>(null);
+  const [followBusy, setFollowBusy] = useState(false);
+  const [endpointError, setEndpointError] = useState("");
   const [copyFeedback, setCopyFeedback] = useState<{ key: string; tone: "success" | "error"; message: string } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -1465,6 +1467,21 @@ export function EndpointsPage() {
     const updated = await api<Endpoint>(`/endpoints/${endpoint.id}`, { method: "PATCH", body: JSON.stringify({ is_active: !endpoint.is_active }) });
     setData(endpoints.map((item) => item.id === updated.id ? updated : item));
   }
+  async function toggleFollowLatest(endpoint: Endpoint) {
+    setFollowBusy(true);
+    setEndpointError("");
+    try {
+      const updated = await api<Endpoint>(`/endpoints/${endpoint.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ follow_latest: !endpoint.follow_latest }),
+      });
+      setData((current) => current.map((item) => item.id === updated.id ? updated : item));
+    } catch (error) {
+      setEndpointError(error instanceof Error ? error.message : "更新版本跟随设置失败");
+    } finally {
+      setFollowBusy(false);
+    }
+  }
   async function rotate(endpoint: Endpoint) {
     const updated = await api<EndpointCreated>(`/endpoints/${endpoint.id}/rotate-key`, { method: "POST" });
     setSecret(updated);
@@ -1473,6 +1490,7 @@ export function EndpointsPage() {
   return <>
     <Breadcrumbs items={[{ label: "工作台", to: "/app" }, { label: "API Endpoint" }]} />
     <div className="workspace-section-head"><h1>API Endpoint</h1></div>
+    {endpointError && <p role="alert">{endpointError}</p>}
     {secret && <section className="secret-banner"><div><span className="eyebrow">新密钥 · 仅显示一次</span><strong>{secret.name}</strong><code>{secret.api_key}</code></div><button className={`button secondary ${copyFeedback?.key === "secret" && copyFeedback.tone === "success" ? "copied" : ""}`} onClick={() => void copyText("secret", "API Key", secret.api_key)}>{copyFeedback?.key === "secret" && copyFeedback.tone === "success" ? <Check size={16} /> : <Copy size={16} />}{copyFeedback?.key === "secret" && copyFeedback.tone === "success" ? "已复制" : "复制密钥"}</button></section>}
     {loading ? <div className="panel detail-loading" /> : endpoints.length ? <div className="endpoint-grid">{endpoints.map((endpoint) => {
       const path = endpointInvokePath(endpoint);
@@ -1482,10 +1500,19 @@ export function EndpointsPage() {
       const urlCopied = copyFeedback?.key === urlCopyKey && copyFeedback.tone === "success";
       const curlCopied = copyFeedback?.key === curlCopyKey && copyFeedback.tone === "success";
       return <TiltSurface className="endpoint-card-tilt" key={endpoint.id}><article className="panel endpoint-card">
-        <header><div><h3>{endpoint.name}</h3><p>{endpoint.skill_name} · v{endpoint.version}</p></div><span className={endpoint.is_active ? "endpoint-live" : "endpoint-off"}>{endpoint.is_active ? "运行中" : "已停用"}</span></header>
+        <header><div><h3>{endpoint.name}</h3><p>{endpoint.skill_name} · {endpoint.active_version ? `调用 v${endpoint.active_version}` : "暂无可用版本"}</p></div><span className={endpoint.is_active ? "endpoint-live" : "endpoint-off"}>{endpoint.is_active ? "运行中" : "已停用"}</span></header>
         <div className="endpoint-url"><code>POST {path}</code><button className={urlCopied ? "copied" : ""} type="button" title={urlCopied ? "调用地址已复制" : "复制调用地址"} aria-label={urlCopied ? "调用地址已复制" : "复制调用地址"} onClick={() => void copyText(urlCopyKey, "调用地址", `${window.location.origin}${path}`)}>{urlCopied ? <Check size={14} /> : <Copy size={14} />}</button></div>
         <details className="endpoint-guide"><summary><Code2 size={14} />查看 cURL 调用示例</summary><div><pre><code>{curl}</code></pre><button className={`button ghost compact ${curlCopied ? "copied" : ""}`} type="button" onClick={() => void copyText(curlCopyKey, "cURL 示例", curl)}>{curlCopied ? <Check size={14} /> : <Copy size={14} />}{curlCopied ? "已复制" : "复制示例"}</button></div></details>
-        <footer><button className="button ghost compact" onClick={() => rotate(endpoint)}><RotateCw size={14} />轮换密钥</button><button className={`button compact ${endpoint.is_active ? "danger" : "secondary"}`} onClick={() => toggle(endpoint)}>{endpoint.is_active ? <PowerOff size={14} /> : <Power size={14} />}{endpoint.is_active ? "停用" : "启用"}</button></footer>
+        <footer>
+          <button className="button ghost compact" type="button" role="switch" aria-checked={endpoint.follow_latest}
+            aria-label={`${endpoint.slug} 自动跟随新版`} disabled={followBusy}
+            title={`开启后，新请求使用最新兼容的已发布版本。关闭后固定使用 v${endpoint.version}。`}
+            onClick={() => void toggleFollowLatest(endpoint)}>
+            {endpoint.follow_latest ? "自动跟随新版" : `固定 v${endpoint.version}`}
+          </button>
+          <button className="button ghost compact" onClick={() => rotate(endpoint)}><RotateCw size={14} />轮换密钥</button>
+          <button className={`button compact ${endpoint.is_active ? "danger" : "secondary"}`} onClick={() => toggle(endpoint)}>{endpoint.is_active ? <PowerOff size={14} /> : <Power size={14} />}{endpoint.is_active ? "停用" : "启用"}</button>
+        </footer>
       </article></TiltSurface>;
     })}</div> : <EmptyState icon={Zap} title="还没有 Endpoint" description="进入一个已发布且当前可运行的 Skill 版本，点击“发布为 API”。" />}
     {copyFeedback && <div className={`copy-toast ${copyFeedback.tone}`} role={copyFeedback.tone === "error" ? "alert" : "status"} aria-live="polite">{copyFeedback.tone === "success" ? <Check size={17} /> : <AlertTriangle size={17} />}<span>{copyFeedback.message}</span></div>}

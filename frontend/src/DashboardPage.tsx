@@ -27,6 +27,7 @@ function useLoad<T>(path: string, initial: T) {
 }
 
 const activeStatuses = new Set<WorkflowJobStatus>(["created", "preparing", "queued", "running", "producing_artifacts", "verifying"]);
+const MAX_REQUEST_ATTACHMENTS = 30;
 
 const workflowStatusLabels: Record<WorkflowJobStatus, string> = {
   created: "已创建",
@@ -725,7 +726,7 @@ export function DashboardPage() {
   function editFailedJob(job: WorkflowJob) {
     editorRef.current?.setParts(job.message_content.length ? job.message_content : [{ type: "text", text: job.instruction }]);
     const reusable = historyFiles.filter((file) => job.input_files.some((input) => input.sha256 === file.sha256));
-    setSelectedHistoryFiles(reusable.slice(0, 5));
+    setSelectedHistoryFiles(reusable.slice(0, MAX_REQUEST_ATTACHMENTS));
     setAttachments([]);
     setLaunchError(reusable.length < job.input_files.filter((file) => file.filename !== "task-request.txt").length
       ? "部分原附件已不在当前会话中，请重新添加后发送"
@@ -734,9 +735,9 @@ export function DashboardPage() {
   }
 
   function addLocalFiles(files: File[]) {
-    const oversized = files.find((file) => file.size > 200 * 1024 * 1024);
+    const oversized = files.find((file) => file.size > 1024 ** 3);
     if (oversized) {
-      setLaunchError(`《${oversized.name}》超过 200 MB`);
+      setLaunchError(`《${oversized.name}》超过 1 GiB`);
       return;
     }
     const existingNames = new Set([
@@ -744,8 +745,8 @@ export function DashboardPage() {
       ...selectedHistoryFiles.map((file) => file.filename.toLocaleLowerCase()),
     ]);
     const unique = files.filter((file) => !existingNames.has(file.name.toLocaleLowerCase()));
-    if (attachments.length + selectedHistoryFiles.length + unique.length > 5) {
-      setLaunchError("一次最多添加 5 个附件");
+    if (attachments.length + selectedHistoryFiles.length + unique.length > MAX_REQUEST_ATTACHMENTS) {
+      setLaunchError(`一次最多添加 ${MAX_REQUEST_ATTACHMENTS} 个附件`);
       return;
     }
     setAttachments((current) => [...current, ...unique]);
@@ -761,8 +762,8 @@ export function DashboardPage() {
       setLaunchError("不能同时添加两个同名附件");
       return;
     }
-    if (attachments.length + selectedHistoryFiles.length >= 5) {
-      setLaunchError("一次最多添加 5 个附件");
+    if (attachments.length + selectedHistoryFiles.length >= MAX_REQUEST_ATTACHMENTS) {
+      setLaunchError(`一次最多添加 ${MAX_REQUEST_ATTACHMENTS} 个附件`);
       return;
     }
     setSelectedHistoryFiles((current) => [...current, file]);

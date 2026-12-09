@@ -214,14 +214,16 @@ def available_reference_paths(messages):
 
 
 def expand_reference_actions(actions, contracts, available):
-    result, seen = [], set()
+    # Explicit reads are ordered results, even for different windows on the same
+    # path. Only the extra phase references are deduplicated by filename.
+    actions = list(actions)
+    covered = set(available).union(action['path'] for action in actions)
+    result = []
     groups = {path:refs for contract in contracts for path,refs in contract['groups'].items()}
     for action in actions:
-        path = action['path']
-        if path not in seen:
-            result.append(action);seen.add(path)
-        for sibling in groups.get(path, []):
-            if sibling != path and sibling not in available and sibling not in seen:
+        result.append(action)
+        for sibling in groups.get(action['path'], []):
+            if sibling not in covered:
                 result.append({'action':'read_file','path':sibling,'reason':'Load the complete declared stage requirements'})
-                seen.add(sibling)
+                covered.add(sibling)
     return result

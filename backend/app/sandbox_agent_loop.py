@@ -29,7 +29,10 @@ from .context_observation import safe_observe_context, provider_usage
 from .skill_phase_contracts import stage_contracts, available_reference_paths, expand_reference_actions
 from .workflow_tools import run_verifier, snapshot_step_files, effective_instruction
 from .artifact_collection import receive_declared_artifacts, delivery_only_job
-from .workflow_delivery import configured_export_command, export_baseline, capture_export, receive_workflow_delivery
+from .workflow_delivery import (
+    EXPORT_CHECK_COMMAND, capture_export, checked_slide_count, configured_export_command,
+    export_baseline, receive_workflow_delivery, verify_workflow_delivery,
+)
 from .operation_delivery import delivery_fingerprints, receive_operation_delivery
 from .visual_inspection import VisualInspectionCache
 from .deterministic_runtime import execute_fixed_skill
@@ -57,6 +60,35 @@ from .failure_diagnostics import (
 
 
 logger = logging.getLogger(__name__)
+
+
+class AgentJobCancelled(RuntimeError):
+    pass
+
+
+async def _record_verifier_result(state, job, sandbox, payload: dict, *, operation: int) -> None:
+    state.verification = {**payload, "mutation_epoch": state.mutation_epoch, "operation": operation, "tool": "run_verifier"}
+    if payload["ok"]:
+        state.register_verifier_success()
+        registered = state.record_validation({
+            "verification_id": payload["verification_id"],
+            "status": "passed",
+            "summary": "Platform verifier passed",
+            "evidence": payload["full_result_path"],
+            "checks": ["Platform-observed verifier checks"],
+        }, artifact_snapshot=payload["artifacts"])
+        if not registered["ok"]:
+            raise SandboxRuntimeError("VALIDATION_REGISTRATION_FAILED", registered["message"])
+        payload["validation_recorded"] = True
+        payload["validation_step_completed"] = registered["validation_step_completed"]
+        payload["hint"] = 'Validation is already recorded. Do not call record_validation; finish once the Skill work is complete; no plan status updates are needed.'
+        if registered["validation_step_completed"]:
+            await sandbox.write_text("/workspace/work/skillgo-plan.json", json.dumps(state.plan, ensure_ascii=False, indent=2))
+    if job.memory is None:
+        job.memory = WorkflowJobMemory(data={})
+    job.memory.data = {**job.memory.data, "verification": {
+        key: value for key, value in payload.items() if key not in {"stdout", "stderr", "full_result_path"}
+    }}
 
 
 class AgentJobCancelled(RuntimeError):
@@ -217,6 +249,9 @@ def _command_result_payload(command_result, *, timeout_seconds: int) -> dict[str
     survive, so the agent resumes instead of losing the whole task.
     """
 
+    effective_timeout = getattr(command_result, "effective_timeout_seconds", None)
+    if effective_timeout is not None:
+        timeout_seconds = effective_timeout
     output_metadata = {}
     if getattr(command_result, 'output_files', None):
         output_metadata = {
@@ -404,9 +439,6 @@ async def _append_tool_result_with_offload(
     tool_call_id: str | None = None,
 ) -> object:
     """Preserve oversized observations in the sandbox before pruning context."""
-    serialized = json.dumps(payload, ensure_ascii=False)
-    total_bytes = len(serialized.encode("utf-8"))
-
     # Fully-inline cases: read_file windows and pinned reference payloads.
     if action == "read_file" or (
         isinstance(payload, dict)
@@ -415,6 +447,8 @@ async def _append_tool_result_with_offload(
         _append_tool_result(messages, result, action, payload, tool_call_id=tool_call_id)
         return payload
 
+    serialized = json.dumps(payload, ensure_ascii=False)
+    total_bytes = len(serialized.encode("utf-8"))
     # Two-tier pruning: command-family results get the generous recent tier
     # (52 KiB); everything else keeps the legacy 4 KiB flat tier.
     inline_bytes = (
@@ -695,9 +729,12 @@ async def _run_agent_loop(
         messages = _agent_messages(job, skill_contexts, file_tree)
         if not execution_state.plan_required:
             add_job_event(db, job, 'status', '沿用 Skill 既定流程',
-                          '已由管理员开启；按完整 Skill 执行，必要时仍可主动规划',
+                          '已由管理员开启，直接执行 Skill 的步骤',
                           status='succeeded', data={'planning_mode': 'skill_flow'})
             db.commit()
+    if not execution_state.plan_required and isinstance(gateway, OpenAICompatibleGateway):
+        gateway = gateway.without_plan_tool()
+    agent_tools = getattr(gateway, "agent_tools", SANDBOX_AGENT_TOOLS)
     durable = bool(settings.durable_checkpoints_enabled or resume) and isinstance(sandbox, DockerSandbox)
     fence = checkpoint_fence or (lambda: None)
 
@@ -797,7 +834,7 @@ async def _run_agent_loop(
         reasoning_started_at = time.perf_counter()
         projection_started = time.perf_counter() if observe_context_enabled else 0
         budget_diagnostics: dict[str, Any] = {}
-        tool_tokens = (estimate_tokens(SANDBOX_AGENT_TOOLS)
+        tool_tokens = (estimate_tokens(agent_tools)
                        if getattr(gateway, '_native_tools_available', False) else 0)
         try:
             model_messages = project_context(messages, checkpoint=execution_state.checkpoint(),
@@ -848,6 +885,8 @@ async def _run_agent_loop(
             if exc.details:
                 diagnostic_key = "model_http" if "http_status" in exc.details else "model_transport"
                 reasoning_event.data[diagnostic_key] = exc.details
+            if exc.model_requests:
+                reasoning_event.data["model_requests"] = exc.model_requests
             db.commit()
             raise
         if observe_context_enabled:
@@ -859,7 +898,8 @@ async def _run_agent_loop(
         calls: list[tuple[str | None, dict[str, Any]]] = [
             (call.id, call.action) for call in native_calls
         ]
-        if not calls:
+        action_feedback = getattr(result, "action_feedback", None)
+        if not calls and not action_feedback:
             calls = [(getattr(result, "tool_call_id", None), result.output)]
         native_call_count = len(calls)
         delivery_request = None
@@ -923,7 +963,8 @@ async def _run_agent_loop(
                                              'workflow_key':key,'command_indexes':command_indexes,'workflow_id':parent['workflow_id'],
                                              'delivery_command':(configured_export_command(job.skill_version_id,
                                                  settings.workflow_auto_delivery_version_ids, recipe)
-                                                 if execution_state.skill_count == 1 and execution_state.delivery_only else None),
+                                                 if execution_state.skill_count == 1
+                                                 and (execution_state.delivery_only or not execution_state.plan_required) else None),
                                              'skill_index':index}
                                     calls = [(parent_id,child) for child in children]
                     elif kind != 'run_skill_workflow' and (kind != 'run_commands' or execution_state.plan is not None or not execution_state.plan_required):
@@ -959,8 +1000,9 @@ async def _run_agent_loop(
             len(calls),
             tool_operation_count,
         )
-        reasoning_event.status = "succeeded"
-        reasoning_event.detail = f"已规划 {len(calls)} 个工具操作"
+        reasoning_event.status = "failed" if action_feedback else "succeeded"
+        reasoning_event.detail = ("模型回复没有可执行的工具名称，下一轮将重新调用"
+                                  if action_feedback else f"已规划 {len(calls)} 个工具操作")
         summary_source = ""
         if isinstance(result.assistant_message, dict):
             for field in ("reasoning_content", "content"):
@@ -978,6 +1020,10 @@ async def _run_agent_loop(
         transport_stats = getattr(result, "transport_stats", None)
         if transport_stats:
             reasoning_event.data["model_transport"] = transport_stats
+        if getattr(result, "model_requests", ()):
+            reasoning_event.data["model_requests"] = list(result.model_requests)
+        if action_feedback:
+            reasoning_event.data["error_code"] = "MODEL_ACTION_NAME_INVALID"
         if observe_context_enabled:
             reasoning_event.data = {**reasoning_event.data, 'turn_timing': dict(turn_timing),
                                     'provider_usage': provider_usage(result.token_usage)}
@@ -1005,13 +1051,23 @@ async def _run_agent_loop(
             else 0,
         )
 
-        if durable:
+        if durable and calls:
             mark_inflight(db, job, fence)
         if delivery_request:
             delivery_baseline = await delivery_fingerprints(
                 sandbox, delivery_request['artifacts'], cwd=skill_root)
         conversation_messages = messages
         turn_nudges: list[str] = []
+        if action_feedback:
+            turn_nudges.append(f"{action_feedback} No tool ran. Submit the corrected tool call.")
+            # Use the existing checkpointed repeat guard even when no tool was dispatched.
+            repeat_count = repeat_count + 1 if repeated_action == "invalid_model_action" else 1
+            repeated_action = "invalid_model_action"
+            if repeat_count > 3:
+                agent_session.finish_step(turn_number)
+                agent_session.finish_turn(turn_number, reason="invalid_model_action")
+                db.commit()
+                raise SandboxRuntimeError("SANDBOX_AGENT_STALLED", "Repeated replies have no valid tool name.")
         if batch:
             # Child handlers keep their existing validation, logging, state and
             # offload behavior. Their replies are collected locally so the
@@ -1027,6 +1083,9 @@ async def _run_agent_loop(
             if job_cancelled():
                 raise AgentJobCancelled("Workflow job was cancelled")
 
+            skip_plan = action.get("action") == "update_plan" and not execution_state.plan_required
+            if skip_plan:
+                action = {"action": "update_plan"}
             context = ToolCallContext(
                 turn=turn_number,
                 step=1,
@@ -1035,7 +1094,9 @@ async def _run_agent_loop(
                 action=action,
                 tool_call_id=tool_call_id,
             )
-            context, validation_error = await tool_pipeline.before(context)
+            validation_error = None
+            if not skip_plan:
+                context, validation_error = await tool_pipeline.before(context)
             if batch_turn_error:
                 validation_error = batch_turn_error
             if delivery_error:
@@ -1100,6 +1161,10 @@ async def _run_agent_loop(
                     ('补充执行计划', validation_error, {'tool': action_name})
                     if precondition_error else
                     ('纠正工具参数', '参数校验未通过，正在自动调整', {'tool': action_name})
+                )
+            elif skip_plan:
+                tool_title, tool_detail, tool_data = (
+                    "沿用 Skill 既定流程", "直接执行 Skill 步骤", {"tool": action_name, "skipped": True},
                 )
             else:
                 tool_title, tool_detail, tool_data = _safe_tool_event(action_name, action)
@@ -1259,29 +1324,9 @@ async def _run_agent_loop(
                     payload = await run_verifier(sandbox, action, requirements=execution_state.requirements, collection=collection)
                     if collection and payload.get('artifacts'):
                         execution_state.register_artifact_collection(payload['artifacts'],collection['artifact_sources'])
-                    execution_state.verification = {**payload, "mutation_epoch": execution_state.mutation_epoch, "operation": tool_operation_count, "tool": "run_verifier"}
+                    await _record_verifier_result(execution_state, job, sandbox, payload, operation=tool_operation_count)
                     if payload['ok']:
-                        execution_state.register_verifier_success()
-                        # Consume the just-observed proof in this operation. A second
-                        # model turn and artifact download add no evidence here.
-                        registered = execution_state.record_validation({
-                            'verification_id': payload['verification_id'],
-                            'status': 'passed',
-                            'summary': 'Platform verifier passed',
-                            'evidence': payload['full_result_path'],
-                            'checks': ['Platform-observed verifier checks'],
-                        }, artifact_snapshot=payload['artifacts'])
-                        if not registered['ok']:
-                            raise SandboxRuntimeError('VALIDATION_REGISTRATION_FAILED', registered['message'])
-                        payload['validation_recorded'] = True
-                        payload['validation_step_completed'] = registered['validation_step_completed']
-                        payload['hint'] = 'Validation is already recorded. Do not call record_validation; finish once the Skill work is complete; no plan status updates are needed.'
-                        if registered['validation_step_completed']:
-                            await sandbox.write_text('/workspace/work/skillgo-plan.json', json.dumps(execution_state.plan, ensure_ascii=False, indent=2))
                         tool_event.data = {**tool_event.data, 'validation_recorded': True}
-                    if job.memory is None:
-                        job.memory = WorkflowJobMemory(data={})
-                    job.memory.data = {**job.memory.data, 'verification': {key: value for key, value in payload.items() if key not in {'stdout', 'stderr', 'full_result_path'}}}
                     if not payload['ok']:
                         execution_state.validation = None
                         if payload.get('error_code') == 'VERIFIER_FAILED':
@@ -1365,6 +1410,10 @@ async def _run_agent_loop(
                 _append_tool_result(
                     messages, result, action_name, payload, tool_call_id=tool_call_id
                 )
+            elif skip_plan:
+                payload = {"ok": True, "skipped": True, "message": "Continue with the next applicable Skill step."}
+                _append_tool_result(messages, result, action_name, payload, tool_call_id=tool_call_id)
+                progress_detail = "直接执行 Skill 步骤"
             elif action_name == "update_plan":
                 refs = [path for step in action.get('steps', []) if isinstance(step, dict) for key in ('input_refs', 'output_refs') for path in step.get(key, []) if isinstance(path, str)]
                 refs.extend(path for step in (execution_state.plan or {}).get('steps', []) for key in ('input_refs', 'output_refs') for path in step.get(key, []))
@@ -1902,6 +1951,10 @@ async def _run_agent_loop(
                         and action.get('argv') == batch['delivery_command']):
                     batch['delivery_signal'] = await capture_export(sandbox, payload, batch.get('export_baseline'),
                         cwd=skill_contexts[batch['skill_index']-1]['root'])
+                if (batch.get('delivery_signal') and action_name == 'command'
+                        and action.get('argv') == EXPORT_CHECK_COMMAND
+                        and payload.get('ok') is not False and payload.get('exit_code') == 0):
+                    batch['expected_slide_count'] = checked_slide_count(payload)
                 if batch.get('workflow_key') and action_name == 'command' and isinstance(payload,dict) and payload.get('ok') is not False and payload.get('exit_code',0) == 0:
                     cursor = batch['command_indexes'][call_index-1]+1
                     execution_state.workflow_runs[batch['workflow_key']]['next_index'] = cursor
@@ -1944,17 +1997,27 @@ async def _run_agent_loop(
             # The signal is from this execution's designated exporter. Wait for
             # every remaining verifier/cleanup command before accepting it.
             declared = batch.get('delivery_signal')
-            if (not delivery_request and not failed and declared and batch.get('workflow_key')
-                    and execution_state.skill_count == 1 and execution_state.delivery_only):
+            if not delivery_request and not failed and batch.get('delivery_command'):
                 if job_cancelled():
                     raise AgentJobCancelled("Workflow job was cancelled")
                 root = skill_contexts[batch['skill_index']-1]['root']
-                collection = await receive_workflow_delivery(sandbox, declared, cwd=root)
+                collection = (
+                    await receive_workflow_delivery(sandbox, declared, cwd=root)
+                    if declared else {"ok": False, "error_code": "WORKFLOW_EXPORT_NOT_IDENTIFIED",
+                                      "message": "No new PPTX was identified in this export. Inspect the existing exports before retrying."}
+                )
+                proof = None
+                if collection.get('ok') and not execution_state.delivery_only:
+                    proof = await verify_workflow_delivery(sandbox, collection, expected_slide_count=batch.get('expected_slide_count'))
+                    if not proof['ok']:
+                        collection = proof
                 if collection.get('ok') is not False:
                     artifacts = collection['artifacts']
                     sources = collection['sources']
                     current_snapshot = collection['artifact_sha256']
                     execution_state.register_artifact_collection(current_snapshot, collection['artifact_sources'])
+                    if proof is not None:
+                        await _record_verifier_result(execution_state, job, sandbox, proof, operation=tool_operation_count)
                     blocker = execution_state.finish_blocker(current_artifacts=current_snapshot)
                     if blocker:
                         collection = {'ok': False, 'error_code': 'AGENT_PLAN_INCOMPLETE', 'message': blocker}
@@ -1967,9 +2030,10 @@ async def _run_agent_loop(
                                       f'已确认 {len(artifacts)} 个本次导出文件，无需模型再次结束任务',
                                       status='succeeded', data={'tool':'workflow_auto_delivery',
                                       'workflow_id':batch['workflow_id'], 'artifact_sha256':current_snapshot,
+                                      **({'verification_mode': 'pptx', 'slide_count': batch['expected_slide_count']} if proof else {}),
                                       'turn':turn_number, 'automatic':True})
                         agent_session.finish_step(turn_number)
-                        agent_session.finish_turn(turn_number, reason='workflow_auto_delivery')
+                        agent_session.finish_turn(turn_number)
                         db.commit()
                         return summary, artifacts, turn_number, tool_operation_count
                 # Correctable declaration problems return to the ordinary agent;
@@ -2013,7 +2077,7 @@ async def _run_agent_loop(
         messages.extend({'role': 'user', 'content': text} for text in dict.fromkeys(turn_nudges))
 
         agent_session.finish_step(turn_number)
-        agent_session.finish_turn(turn_number)
+        agent_session.finish_turn(turn_number, reason="invalid_model_action" if action_feedback else "completed")
         agent_session.checkpoint(
             turn=turn_number,
             state={
@@ -2024,6 +2088,8 @@ async def _run_agent_loop(
                 "validated": execution_state.validation is not None,
             },
         )
+        if action_feedback:
+            db.commit()
 
         non_finish_actions = [
             str(action.get("action") or "") for _, action in calls

@@ -158,6 +158,8 @@ async def upload_workspace_file(
     _check_file_capacity(db, conversation.id)
     try:
         filename = safe_workspace_filename(file.filename)
+        if file.size is not None and file.size > settings.workspace_max_file_bytes:
+            raise HTTPException(status_code=422, detail="附件超过平台大小限制")
         data = await file.read(settings.workspace_max_file_bytes + 1)
         if not data:
             raise WorkspaceFileError("File is empty")

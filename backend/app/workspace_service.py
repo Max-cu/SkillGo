@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import codecs
 import hashlib
+import sys
 import re
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -102,10 +104,30 @@ def file_sha256(data: bytes) -> str:
 
 
 def _decode_text(data: bytes) -> str | None:
-    for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+    limit = max(1000, settings.workspace_extract_max_chars)
+    if len(data) <= 4 * limit:
+        for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+            try:
+                return data.decode(encoding)[:limit]
+            except UnicodeError:
+                continue
+        return None
+    # Validate each entire candidate encoding, retaining only the existing preview.
+    utf16 = "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else (
+        "utf-16-le" if sys.byteorder == "little" else "utf-16-be")
+    for encoding in ("utf-8-sig", "gb18030", utf16):
+        decoder = codecs.getincrementaldecoder(encoding)()
+        pieces = []
+        remaining = limit
         try:
-            return data.decode(encoding)
-        except (UnicodeDecodeError, UnicodeError):
+            for pos in range(0, len(data), 1024 * 1024):
+                end = min(len(data), pos + 1024 * 1024)
+                text = decoder.decode(memoryview(data)[pos:end], final=end == len(data))
+                if remaining:
+                    pieces.append(text[:remaining])
+                    remaining -= len(pieces[-1])
+            return "".join(pieces)
+        except UnicodeError:
             continue
     return None
 

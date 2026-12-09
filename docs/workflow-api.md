@@ -33,20 +33,23 @@ Content-Type: application/json
 {
   "version_id": "skill-version-id",
   "slug": "drawing-check",
-  "name": "图纸一致性校验"
+  "name": "图纸一致性校验",
+  "follow_latest": true
 }
 ```
 
 - 只有**已发布（PUBLISHED）且可运行**的 Skill 版本能创建 Endpoint；`slug` 全局唯一，规则 `^[a-z0-9][a-z0-9-]*[a-z0-9]$`，3-100 字符。
 - 响应 `201`，在 Endpoint 字段之外额外返回一次 **`api_key`（明文密钥，仅此一次）**，请立即保存。
+- 新建 Endpoint 默认跟随最新兼容、已发布且可运行的 Skill 版本。设置 `follow_latest: false` 可固定到创建时指定的版本。升级前已存在的端点保留固定模式。
+- `active_version` 和 `active_version_id` 显示当前调用版本。没有可用的兼容版本时，跟随模式的调用返回 `503` 和 `NO_ACTIVE_SKILL_VERSION`。
 - 常见错误：`409` slug 已占用；`422` 版本不是可外放类型；`409` + `RUNTIME_UNAVAILABLE` 运行环境未就绪。
 
 ### 列出 / 停用启用 / 轮换密钥
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/v1/endpoints` | 列出自己拥有的 Endpoint（管理员可见全部） |
-| `PATCH` | `/api/v1/endpoints/{id}` | 请求体 `{"is_active": false}` 停用，`true` 重新启用；停用后调用返回 `404` |
+| `GET` | `/api/v1/endpoints` | 列出自己拥有的 Endpoint（管理员可见全部）。可用 `skill_id` 筛选 |
+| `PATCH` | `/api/v1/endpoints/{id}` | 用 `is_active` 停用或启用。用 `follow_latest` 切换版本策略。停用后调用返回 `404` |
 | `POST` | `/api/v1/endpoints/{id}/rotate-key` | 立即作废旧密钥并返回新明文密钥 |
 
 ## 2. 创建异步任务

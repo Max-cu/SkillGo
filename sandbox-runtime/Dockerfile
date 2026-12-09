@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get -o Acquire::Retries=5 update \
     && apt-get install -y --no-install-recommends bash ca-certificates curl git jq nodejs npm unzip wget \
-        libreoffice-writer libreoffice-calc libreoffice-impress poppler-utils qpdf ffmpeg \
+        libreoffice-writer libreoffice-calc libreoffice-impress poppler-utils qpdf ffmpeg libarchive-tools \
         fontconfig fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && python -m pip install --no-cache-dir \

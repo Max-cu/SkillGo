@@ -49,6 +49,7 @@ POST_BASELINE_COLUMNS = {
     "skill_versions": {"network_enabled", "follow_skill_flow"},
     "workflow_jobs": {"network_enabled", "network_enabled_by", "follow_skill_flow"},
     "workflow_endpoint_requests": {"request_fingerprint"},
+    "endpoints": {"follow_latest"},
 }
 
 

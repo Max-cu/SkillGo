@@ -491,10 +491,12 @@ class EndpointCreate(BaseModel):
     version_id: str
     slug: str = Field(min_length=3, max_length=100, pattern=r"^[a-z0-9][a-z0-9-]*[a-z0-9]$")
     name: str = Field(min_length=2, max_length=160)
+    follow_latest: bool = True
 
 
 class EndpointPatch(BaseModel):
-    is_active: bool
+    is_active: bool | None = None
+    follow_latest: bool | None = None
 
 
 class EndpointRead(BaseModel):
@@ -504,6 +506,9 @@ class EndpointRead(BaseModel):
     skill_version_id: str
     skill_name: str
     version: str
+    follow_latest: bool
+    active_version_id: str | None
+    active_version: str | None
     slug: str
     name: str
     is_active: bool

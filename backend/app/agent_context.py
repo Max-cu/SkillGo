@@ -7,10 +7,14 @@ from typing import Any
 from .skill_phase_contracts import reference_payloads
 
 
+def _json_size(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
 def estimate_tokens(value: object) -> int:
     # Conservative UTF-8 estimate works for mixed Chinese/English without
     # assuming a tokenizer shared by all private model providers.
-    return len(json.dumps(value, ensure_ascii=False).encode("utf-8")) // 2 + 1
+    return _json_size(value) // 2 + 1
 
 
 def _deduplicate_reference_shelf(shelf, retained_messages):
@@ -98,7 +102,14 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         groups[-1].append(message)
     latest = groups[-1] if groups else []
     reserve = initial_exchange_reserve if not latest else 0
-    required = estimate_tokens([*pinned, memory, *latest]) + tool_tokens + reserve
+    # With json.dumps' default ", " separator, joining non-empty JSON arrays
+    # adds exactly their byte lengths (the two brackets become ", "). Keep
+    # byte counts until division to preserve mixed UTF-8 rounding boundaries.
+    fixed_bytes = _json_size([*pinned, *latest]) if pinned or latest else 0
+    def minimum_tokens(state_message):
+        return (fixed_bytes + _json_size([state_message])) // 2 + 1 + tool_tokens + reserve
+
+    required = minimum_tokens(memory)
     parts = {
         'input_budget_tokens': max_tokens,
         'pinned_estimated_tokens': estimate_tokens(pinned),
@@ -127,7 +138,7 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         if not isinstance(entry, dict):
             continue
         trial = memory_message([], [entry, *shelf])
-        if estimate_tokens([*pinned, trial, *latest]) + tool_tokens + reserve > max_tokens:
+        if minimum_tokens(trial) > max_tokens:
             continue
         shelf = [entry, *shelf]
     memory = memory_message([], shelf)
@@ -145,18 +156,19 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         if estimate_tokens(candidate) > 1024:
             break
         trial = memory_message(candidate, shelf)
-        if estimate_tokens([*pinned, trial, *latest]) + tool_tokens + reserve > max_tokens:
+        if minimum_tokens(trial) > max_tokens:
             break
         recent = candidate
         memory = trial
 
     selected = [latest] if latest else []
+    history_bytes = fixed_bytes + _json_size([memory])
     for group in reversed(groups[:-1]):
-        candidate = [group, *selected]
-        projected = [*pinned, *(message for exchange in candidate for message in exchange), memory]
-        if estimate_tokens(projected) + tool_tokens > max_tokens:
+        history_bytes += _json_size(group)
+        if history_bytes // 2 + 1 + tool_tokens > max_tokens:
             break
-        selected = candidate
+        selected.append(group)
+    selected.reverse()
     # The mutable state message goes LAST: history is append-only between
     # turns, so [pinned + history] stays a stable token prefix and providers
     # with prefix caching skip re-prefilling the whole exchange log each turn.

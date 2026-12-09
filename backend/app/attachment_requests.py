@@ -5,6 +5,9 @@ import json
 from fastapi import HTTPException
 
 
+MAX_REQUEST_ATTACHMENTS = 30
+
+
 def parse_existing_file_ids(raw: str) -> list[str]:
     """Validate historical attachment selections for chat and Skill job requests."""
     if not raw.strip():

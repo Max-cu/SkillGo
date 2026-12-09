@@ -987,7 +987,11 @@ def test_worker_fails_instead_of_waiting_when_model_keeps_asking(client, user_he
         def __init__(self, *args, **kwargs): super().__init__()
         def __enter__(self): return self
         def __exit__(self, *args): type(self).closed = True
-        def put_files(self, files): self.files.update({f'/workspace/{path}': data for path, data in files.items()})
+        def put_files(self, files):
+            self.files.update({
+                f'/workspace/{path}': data if isinstance(data, bytes) else data.read_bytes()
+                for path, data in files.items()
+            })
     class Gateway:
         connection = SimpleNamespace(context_tokens=48000)
         def for_model(self, name): return self

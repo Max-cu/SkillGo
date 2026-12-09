@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.config import settings
 from app.model_gateway import ModelResult
 from app.sandbox_runtime import SandboxRuntimeError
 from app.artifact_validation import (
@@ -303,7 +304,8 @@ def test_record_validation_event_does_not_expose_evidence_text():
         ("code", "", "non-empty"),
         ("code", "x" * 60_001, "60000"),
         ("args", ["x"] * 17, "at most 16"),
-        ("timeout_seconds", 601, "between 1 and 600"),
+        ("timeout_seconds", settings.sandbox_command_timeout_seconds + 1,
+         f"between 1 and {settings.sandbox_command_timeout_seconds}"),
     ],
     ids=["empty-code", "oversized-code", "too-many-args", "timeout-too-large"],
 )

@@ -33,11 +33,11 @@ def test_command_schema_documents_budget_alignment():
     assert "--workers" in text
 
 
-def test_run_python_schema_documents_600_ceiling():
-    desc = _tool("run_python")["parameters"]["properties"]["timeout_seconds"]
-    text = desc["description"].lower()
-    assert desc["minimum"] == 1 and desc["maximum"] == 600
-    assert "600" in text and "preserved" in text
+def test_run_python_and_verifier_share_the_command_ceiling():
+    for tool in ("run_python", "run_verifier"):
+        desc = _tool(tool)["parameters"]["properties"]["timeout_seconds"]
+        assert desc["minimum"] == 1 and desc["maximum"] == BUDGET
+        assert str(BUDGET) in desc["description"] and "preserved" in desc["description"]
 
 
 def test_system_prompt_contains_timeout_alignment_rule():
@@ -51,7 +51,7 @@ def test_system_prompt_contains_timeout_alignment_rule():
     # The ceiling is rendered from settings (no hardcoded 900 in the prompt).
     assert "command hard limit " in source
     assert str(BUDGET) in source
-    assert "up to 600" in source
+    assert "The same command budget applies to run_python and run_verifier" in source
     assert "--workers" in source
     assert "without" in source.lower() and "destroying the sandbox" in source.lower()
 

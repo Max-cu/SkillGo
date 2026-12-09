@@ -49,7 +49,7 @@ def test_protocol_selects_consistent_task_policies(monkeypatch, count, flow, del
     system = result[0]['content']
     platform = platform_text(system)
     optional = count == 1 and flow
-    assert ('Planning is optional' in platform) == optional
+    assert ('Administrator-selected Skill flow mode' in platform) == optional
     assert ('Inspect inputs, then call update_plan' in platform) != optional
     assert ('Platform delivery-only policy:' in platform) == delivery
     assert ('Full verification policy:' in platform) != delivery
@@ -102,8 +102,8 @@ def test_skill_checks_remain_verbatim_in_direct_delivery_mode(monkeypatch):
     platform = platform_text(system)
     assert 'including its own checks' in platform
     assert 'Do not write an extra verifier or call run_verifier' in platform
-    assert 'no additional framework verification stage is needed' in platform
-    assert 'Planning is optional' in platform
+    assert 'No additional framework validation report or record_validation is required' in platform
+    assert 'Administrator-selected Skill flow mode' in platform
 
 
 def test_protocol_keeps_runtime_constraints_for_json_only_models(monkeypatch):

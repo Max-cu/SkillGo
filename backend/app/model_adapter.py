@@ -228,7 +228,6 @@ async def _streamed_attempt(
     """
     request_headers = {**headers, "Accept": "text/event-stream"}
     if httpx.URL(url).host == "api.deepseek.com":
-        # Avoid decoding failures on the official DeepSeek SSE endpoint.
         request_headers["Accept-Encoding"] = "identity"
     progress = _ProgressBudget(connection, attempt_started, stats)
     # AsyncExitStack registers cleanup only after a successful, bounded enter.
@@ -301,7 +300,8 @@ async def post_json(connection, url: str, *, headers: dict, body: dict):
                         headers=headers, body=body,
                         attempt_started=started, deadline=deadline, stats=stats,
                     )
-            except (httpx.ConnectError, httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.ReadError,
+                    httpx.RemoteProtocolError) as exc:
                 _with_diagnostics(exc, stats)
                 logger.warning('Model transport attempt=%d duration_ms=%d error=%s first_chunk_ms=%s chunks=%d bytes=%d',
                                attempt + 1, round((time.monotonic() - started) * 1000),

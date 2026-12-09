@@ -69,7 +69,7 @@ def test_single_skill_can_write_and_finish_without_forced_plan_only_when_enabled
                 prompt = messages[0]['content']
                 assert ('Administrator-selected Skill flow mode' in prompt) == enabled
                 assert ('call update_plan before producing files' in prompt) != enabled
-                assert ('Planning is optional: use update_plan only when coordination or recovery needs it' in prompt) == enabled
+                assert ('Start with the first applicable Skill step' in prompt) == enabled
                 assert context['skill_md'] in prompt
                 return ModelResult({'action': 'write_file', 'path': '/workspace/output/answer.txt',
                                     'content': '42', 'reason': 'Follow Skill'}, 'test', {})
@@ -137,7 +137,7 @@ def test_old_database_migration_adds_disabled_flags_and_keeps_rows():
     initialize_schema(engine)
     with engine.connect() as c:
         assert c.execute(text('select count(*) from users')).scalar() == 1
-        assert c.execute(text('select version_num from alembic_version')).scalar() == '20261118_0010'
+        assert c.execute(text('select version_num from alembic_version')).scalar() == '20261207_0011'
         assert c.execute(text("select follow_skill_flow from skill_versions where id='version-kept'")).scalar() == 0
         assert c.execute(text("select follow_skill_flow from workflow_jobs where id='job-kept'")).scalar() == 0
         assert c.execute(text("select instruction from workflow_jobs where id='job-kept'")).scalar() == 'Original request'

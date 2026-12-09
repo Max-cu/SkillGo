@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 from uuid import uuid4
 from typing import Any
 
-from .artifact_validation import snapshot_sandbox_artifacts
+from .artifact_validation import pptx_only, snapshot_sandbox_artifacts
 from .artifact_collection import receive_declared_artifacts
 from .sandbox_runtime import SandboxRuntimeError
 
@@ -97,6 +97,33 @@ async def snapshot_step_files(sandbox, paths: list[str]) -> dict[str, str]:
     return files
 
 
+async def _verify_pptx(sandbox, collection: dict, expected: int | None, verification_id: str) -> dict:
+    counts: dict[str, int] = {}
+    snapshot = await snapshot_sandbox_artifacts(
+        sandbox, paths=collection["artifacts"], pptx_slide_counts=counts,
+    )
+    checks = [
+        {
+            "requirement_id": f"pptx-{index}",
+            "passed": expected is None or count == expected,
+            "observed": f"{PurePosixPath(path).name}: {count} slides"
+                        + (f" (expected {expected})" if expected is not None else ""),
+        }
+        for index, (path, count) in enumerate(counts.items(), 1)
+    ]
+    mismatch = next((check["observed"] for check in checks if not check["passed"]), None)
+    ok = mismatch is None
+    payload = {
+        "ok": ok, "verification_id": verification_id, "verification_mode": "pptx",
+        "artifacts": snapshot, "artifact_sources": collection["artifact_sources"], "checks": checks,
+        "error_code": None if ok else "VERIFIER_FAILED",
+        "message": "PPTX integrity and slide count verified" if ok else f"PPTX slide count mismatch: {mismatch}",
+    }
+    report_path = f"/workspace/work/verification/{verification_id}.json"
+    await sandbox.write_text(report_path, json.dumps(payload, ensure_ascii=False))
+    return {**payload, "full_result_path": report_path}
+
+
 async def run_verifier(sandbox, action: dict[str, Any], *, requirements: list[str], collection: dict | None = None) -> dict[str, Any]:
     verification_id = uuid4().hex
     snapshot_error = None
@@ -104,6 +131,14 @@ async def run_verifier(sandbox, action: dict[str, Any], *, requirements: list[st
         collection = await receive_declared_artifacts(sandbox, action['artifacts'], cwd=action.get('cwd') or '/workspace')
         if not collection['ok']:
             return {**collection, 'verification_id':verification_id, 'artifacts':{}}
+    if collection and pptx_only(collection["artifacts"]):
+        try:
+            return await _verify_pptx(sandbox, collection, action.get("expected_slide_count"), verification_id)
+        except SandboxRuntimeError as exc:
+            if exc.code not in {"ARTIFACT_CONTENT_INVALID", "SANDBOX_ARTIFACT_MISSING", "SANDBOX_ARTIFACT_SIZE", "SANDBOX_ARTIFACT_INVALID"}:
+                raise
+            return {"ok": False, "verification_id": verification_id, "verification_mode": "pptx",
+                    "artifacts": {}, "error_code": exc.code, "message": str(exc)}
     async def snapshot():
         nonlocal snapshot_error
         try:
@@ -126,7 +161,7 @@ async def run_verifier(sandbox, action: dict[str, Any], *, requirements: list[st
                 path = PurePosixPath(action.get('cwd') or '/workspace') / path
             verifier_files.update(await snapshot_step_files(sandbox, [str(path)]))
     result = await sandbox.command(action['argv'], cwd=action.get('cwd') or '/workspace',
-                                   timeout_seconds=action.get('timeout_seconds', 120))
+                                   timeout_seconds=action.get('timeout_seconds'))
     after_execution = await snapshot()
     if collection:
         # Verify originals as well as delivery copies. A verifier that mutates

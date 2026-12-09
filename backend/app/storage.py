@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -20,11 +21,20 @@ class LocalObjectStorage:
         target.write_bytes(data)
         return key
 
-    def read(self, key: str) -> bytes:
+    def copy(self, key: str, source_key: str) -> str:
+        target = self.read_path(key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.read_path(source_key), target)
+        return key
+
+    def read_path(self, key: str) -> Path:
         target = (self.root / key).resolve()
         if self.root not in target.parents:
             raise ValueError("invalid storage key")
-        return target.read_bytes()
+        return target
+
+    def read(self, key: str) -> bytes:
+        return self.read_path(key).read_bytes()
 
     def delete(self, key: str) -> bool:
         target = (self.root / key).resolve()

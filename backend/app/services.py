@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
-from .models import AuditEvent, Endpoint, Run, Skill, SkillVersion, User, VersionStatus
+from .models import AuditEvent, Endpoint, Run, Skill, SkillEnvironmentBinding, SkillVersion, User, VersionStatus
 from .runtime_profile import version_runtime_profile
 from .schemas import EndpointRead, RunRead, SkillRead
 
@@ -85,8 +85,36 @@ def run_read(run: Run, context_message_count: int = 0) -> RunRead:
     )
 
 
-def endpoint_read(endpoint: Endpoint) -> EndpointRead:
-    execution_mode = str(version_runtime_profile(endpoint.skill_version)["execution_mode"])
+def resolve_endpoint_version(db: Session, endpoint: Endpoint, anchor_profile: dict) -> SkillVersion | None:
+    anchor = endpoint.skill_version
+    if not endpoint.follow_latest:
+        return anchor
+
+    mode = anchor_profile["execution_mode"]
+    versions = db.scalars(
+        select(SkillVersion)
+        .where(SkillVersion.skill_id == endpoint.skill_id, SkillVersion.status == VersionStatus.PUBLISHED)
+        .order_by(SkillVersion.created_at.desc(), SkillVersion.id.desc())
+        .options(joinedload(SkillVersion.environment_binding).joinedload(SkillEnvironmentBinding.environment))
+    )
+    for candidate in versions:
+        if mode == "instruction_only" and (
+            candidate.input_schema != anchor.input_schema or candidate.output_schema != anchor.output_schema
+        ):
+            continue
+        binding = candidate.environment_binding
+        if binding and binding.environment.status != "ready":
+            continue
+        profile = anchor_profile if candidate.id == anchor.id else version_runtime_profile(candidate)
+        if profile["execution_mode"] == mode and profile["runnable"]:
+            return candidate
+    return None
+
+
+def endpoint_read(db: Session, endpoint: Endpoint) -> EndpointRead:
+    profile = version_runtime_profile(endpoint.skill_version)
+    execution_mode = str(profile["execution_mode"])
+    active = resolve_endpoint_version(db, endpoint, profile)
     return EndpointRead(
         id=endpoint.id,
         owner_id=endpoint.owner_id,
@@ -94,6 +122,9 @@ def endpoint_read(endpoint: Endpoint) -> EndpointRead:
         skill_version_id=endpoint.skill_version_id,
         skill_name=endpoint.skill.name,
         version=endpoint.skill_version.version,
+        follow_latest=endpoint.follow_latest,
+        active_version_id=active.id if active else None,
+        active_version=active.version if active else None,
         slug=endpoint.slug,
         name=endpoint.name,
         is_active=endpoint.is_active,

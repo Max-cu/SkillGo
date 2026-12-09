@@ -137,7 +137,7 @@ https://github.com/user-attachments/assets/eb3e6cdf-cda6-434b-a0a9-4cc0d37262f4
 | --- | --- | --- |
 | 沿用 Skill 既定流程 | 关闭 | 在 Skill 版本管理中开启；仅单 Skill 任务免除强制规划，模型仍可在必要时规划 |
 | 运行联网 | 关闭 | 按版本授权；与既定流程开关相互独立 |
-| 文件接收模式 | 默认开启 | 保留 Skill 自带校验，平台安全接收并保存真实文件；额外的平台完整验证可主动选择 |
+| 文件接收模式 | 默认关闭 | 平台默认执行完整验证。开启后按文件接收策略保存产物，并保留 Skill 自带校验 |
 | 最终操作自动交付 | 默认可用，无需单独开启 | 框架引导模型提前声明最后一组操作及产物；满足条件后直接交付，适用于所有账号、Skill 和文件格式 |
 | 详细上下文观测 | 关闭 | `SKILLGO_CONTEXT_OBSERVABILITY=true`，排查时记录统计，不增加摘要模型调用 |
 
@@ -145,7 +145,7 @@ https://github.com/user-attachments/assets/eb3e6cdf-cda6-434b-a0a9-4cc0d37262f4
 
 通用自动交付需要模型在最后一组工具调用中声明确切文件路径，并包含所有剩余的 Skill 校验和清理。若文件名需运行后才能得知、还需要模型看版，或文件没有在本组中生成/更新，仍使用普通结束路径。无需修改 Skill 包，详见 [通用最终操作交付](docs/final-operation-delivery.md)。
 
-新部署无需配置上述两项。需要额外平台验证时可显式设置 `SKILLGO_ARTIFACT_DELIVERY_ONLY=false`；已有实例的显式配置继续有效，升级不会自动覆盖。
+使用 `SKILLGO_ARTIFACT_DELIVERY_ONLY=true` 可开启文件接收模式。已有实例的显式配置继续有效。
 
 ## 快速开始
 
