@@ -1,7 +1,8 @@
+import { memo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-export default function MarkdownContent({ children, className }: { children: string; className: string }) {
+function MarkdownContent({ children, className }: { children: string; className: string }) {
   return <div className={`${className} agent-markdown`}><ReactMarkdown
     remarkPlugins={[remarkGfm]}
     components={{
@@ -9,3 +10,6 @@ export default function MarkdownContent({ children, className }: { children: str
     }}
   >{children}</ReactMarkdown></div>;
 }
+
+// Leave older answers untouched while a new one streams.
+export default memo(MarkdownContent);

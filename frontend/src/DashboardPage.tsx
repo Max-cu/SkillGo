@@ -5,7 +5,7 @@ import { applyProgress, useJobProgress, liveStatuses as activeStatuses } from ".
 import { ExecutionPlanCard, RunDisclosure } from "./ExecutionPlanCard";
 import { WorkflowQuestion } from "./WorkflowQuestion";
 import { AlertTriangle, ArrowDown, ArrowRight, Check, ChevronDown, ChevronRight, Download, FileCheck2, FileText, FolderClock, MessageSquareText, Minus, Paperclip, PencilLine, Plus, RotateCw, Trash2, Workflow, X, Zap } from "lucide-react";
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useGSAP } from "@gsap/react";
 import { gsap } from "gsap";
@@ -107,17 +107,31 @@ function StructuredPrompt({ parts, fallback }: { parts?: WorkflowMessagePart[]; 
     : <span className="agent-message-skill" key={`${part.skill_id}-${index}`}><Zap />{part.skill_name}</span>)}</>;
 }
 
-const loadMarkdown = () => import("./MarkdownContent");
-const Markdown = lazy(loadMarkdown);
+type ReplyRenderer = ComponentType<{ children: string; className: string }>;
 
-// While one answer streams, leave previously rendered answers untouched.
-const MarkdownContent = memo(function MarkdownContent(props: { children: string; className: string }) {
-  return (
-    <Suspense fallback={<div className={`${props.className} agent-markdown`}>{props.children}</div>}>
-      <Markdown {...props} />
-    </Suspense>
-  );
-});
+function PendingReply({ className }: { className: string }) {
+  return <div className={className} aria-busy="true">正在加载回复…</div>;
+}
+
+function PlainReply({ className, children }: { className: string; children: string }) {
+  return <div className={className}>{children}</div>;
+}
+
+// Fetch once alongside the first conversation request. A failed asset request
+// should still leave replies readable and the editor usable.
+function useReplyRenderer(enabled: boolean): ReplyRenderer {
+  const [renderer, setRenderer] = useState<ReplyRenderer>(() => PendingReply);
+  useEffect(() => {
+    if (!enabled || renderer !== PendingReply) return;
+    let current = true;
+    import("./MarkdownContent").then(
+      module => { if (current) setRenderer(() => module.default); },
+      () => { if (current) setRenderer(() => PlainReply); },
+    );
+    return () => { current = false; };
+  }, [enabled, renderer]);
+  return renderer;
+}
 
 function TraceEvent({ event, forceComplete = false }: { event: WorkflowJobEvent; forceComplete?: boolean }) {
   const duration = eventDuration(event);
@@ -154,7 +168,14 @@ function TraceEvent({ event, forceComplete = false }: { event: WorkflowJobEvent;
 
 }
 
-function WorkflowReply({ job, onDownload, onRetry, onEdit, onAnswered }: { onAnswered: (job: WorkflowJob) => void; job: WorkflowJob; onDownload: (job: WorkflowJob, artifact: WorkflowArtifact) => void; onRetry: (job: WorkflowJob) => void; onEdit: (job: WorkflowJob) => void }) {
+function WorkflowReply({ job, onDownload, onRetry, onEdit, onAnswered, MarkdownContent }: {
+  job: WorkflowJob;
+  onDownload: (job: WorkflowJob, artifact: WorkflowArtifact) => void;
+  onRetry: (job: WorkflowJob) => void;
+  onEdit: (job: WorkflowJob) => void;
+  onAnswered: (job: WorkflowJob) => void;
+  MarkdownContent: ReplyRenderer;
+}) {
   const running = activeStatuses.has(job.status);
   const now = useLiveNow(running);
   const needsAttention = ["failed", "blocked", "cancelled", "waiting_user"].includes(job.status);
@@ -265,6 +286,7 @@ export function DashboardPage() {
   const [attachmentProgress, setAttachmentProgress] = useState<AttachmentProgress | null>(null);
   const [streamingTurn, setStreamingTurn] = useState<StreamingTurn | null>(null);
   const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null);
+  const MarkdownContent = useReplyRenderer(Boolean(loadingConversationId || activeConversation || launching));
   const [launchError, setLaunchError] = useState("");
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
   const formRef = useRef<HTMLFormElement | null>(null);
@@ -398,7 +420,7 @@ export function DashboardPage() {
     if (!activeConversation || !followLatestRef.current) return;
     const frame = window.requestAnimationFrame(() => scrollMessagesToLatest("auto"));
     return () => window.cancelAnimationFrame(frame);
-  }, [activeConversation?.message_count, activeConversation?.messages, launching, streamingTurn?.answer, streamingTurn?.conversationId]);
+  }, [MarkdownContent, activeConversation?.message_count, activeConversation?.messages, launching, streamingTurn?.answer, streamingTurn?.conversationId]);
 
   function toggleSkill(skill: Skill) {
     if (selectedSkillIds.includes(skill.id)) {
@@ -425,7 +447,6 @@ export function DashboardPage() {
 
   async function openConversation(conversationId: string) {
     if (launching || loadingConversationId || conversationActionId || conversationId === activeConversation?.id) return;
-    void loadMarkdown().catch(() => undefined);
     setLoadingConversationId(conversationId);
     setLaunchError("");
     try {
@@ -556,7 +577,6 @@ export function DashboardPage() {
     const focusedElement = document.activeElement;
     if (focusedElement instanceof HTMLElement && formRef.current?.contains(focusedElement)) focusedElement.blur();
     followLatestMessages("auto");
-    void loadMarkdown().catch(() => undefined);
     setLaunching(true);
     setLaunchError("");
     let submittedConversationId = "";
@@ -834,7 +854,7 @@ export function DashboardPage() {
               <div className="agent-workspace-bubble"><StructuredPrompt parts={message.content.parts} fallback={String(message.content.message || "")} />
                 {(message.files.length > 0 || (message.content.files?.length || 0) > 0) && <div className="agent-workspace-files">{message.files.length > 0 ? message.files.map((file) => <span className={file.purged_at ? "expired" : ""} key={file.id}><Paperclip />{file.filename}<small>{file.purged_at ? "已到期" : formatSize(file.size_bytes)}</small>{!file.purged_at && attachmentAnalysisLabel(file) && <em><Check />{attachmentAnalysisLabel(file)}</em>}</span>) : message.content.files?.map((file, index) => <span key={`${file.filename}-${index}`}><Paperclip />{file.filename}<small>{formatSize(file.size_bytes)}</small></span>)}</div>}
               </div><time>{formatTime(message.created_at)}</time>
-            </article> : <article className="agent-workspace-message assistant" key={message.id}><div>{message.kind === "workflow" && message.job ? <WorkflowReply key={message.job.id} job={message.job} onDownload={(job, artifact) => void downloadArtifact(job, artifact)} onRetry={(job) => void retryJob(job)} onEdit={editFailedJob} onAnswered={(updated) => { setActiveConversation((current) => current ? { ...current, messages: current.messages.map((item) => item.job?.id === updated.id ? { ...item, job: updated } : item) } : current); }} /> : <><MarkdownContent className="agent-workspace-answer">{String(message.content.message || "")}</MarkdownContent><time>{formatTime(message.created_at)}{message.model_name ? ` · ${message.model_name}` : ""}{typeof message.content.latency_ms === "number" ? ` · ${formatDuration(message.content.latency_ms)}` : ""}</time></>}</div></article>)}
+            </article> : <article className="agent-workspace-message assistant" key={message.id}><div>{message.kind === "workflow" && message.job ? <WorkflowReply MarkdownContent={MarkdownContent} key={message.job.id} job={message.job} onDownload={(job, artifact) => void downloadArtifact(job, artifact)} onRetry={(job) => void retryJob(job)} onEdit={editFailedJob} onAnswered={(updated) => { setActiveConversation((current) => current ? { ...current, messages: current.messages.map((item) => item.job?.id === updated.id ? { ...item, job: updated } : item) } : current); }} /> : <><MarkdownContent className="agent-workspace-answer">{String(message.content.message || "")}</MarkdownContent><time>{formatTime(message.created_at)}{message.model_name ? ` · ${message.model_name}` : ""}{typeof message.content.latency_ms === "number" ? ` · ${formatDuration(message.content.latency_ms)}` : ""}</time></>}</div></article>)}
             {streamingTurn?.conversationId === activeConversation.id && <>
               <article className="agent-workspace-message user streaming-user">
                 <div className="agent-workspace-bubble">{streamingTurn.prompt}{streamingTurn.attachments.length > 0 && <div className="agent-workspace-files">{streamingTurn.attachments.map((file, index) => <span key={`${file.name}-${index}`}><Paperclip />{file.name}<small>{formatSize(file.size)}</small></span>)}</div>}</div>
