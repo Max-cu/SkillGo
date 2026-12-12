@@ -38,7 +38,7 @@ from .execution_runtime import (
 from .model_gateway import ModelGatewayError, get_model_gateway
 from .models import AgentRun, Artifact, JobStatus, JobStepStatus, RunStatus, User, WorkflowJob, WorkflowJobMemory, utcnow
 from .runtime_profile import version_runtime_profile
-from .environment_capabilities import preflight_environment
+from .environment_capabilities import preflight_environment, reuse_image_probe
 from .prepared_dependencies import annotate_prepared_dependencies
 from .sandbox_agent_loop import (
     AgentNeedsInput,
@@ -632,16 +632,20 @@ async def execute_sandbox_job(
                 )
                 sandbox.immutable_workspace_paths = frozenset(immutable_paths)
                 available_binaries = await _preflight_sandbox_binaries(sandbox, skill_contexts)
-                environment = await preflight_environment(sandbox, skill_contexts)
+                environment = None if checkpoint_bundle else reuse_image_probe(sandbox, skill_contexts, prepared)
+                if environment is None:
+                    environment = await preflight_environment(sandbox, skill_contexts)
                 annotate_prepared_dependencies(environment, prepared)
                 if job.memory is None:
                     job.memory = WorkflowJobMemory(data={})
                 job.memory.data = {**(job.memory.data or {}), 'environment': environment}
                 await sandbox.write_text('/workspace/work/environment.json', json.dumps(environment, ensure_ascii=False, indent=2))
-                add_job_event(db, job, 'status', '运行环境已核验',
+                reused = environment.get("probe_source") == "prepared_image"
+                add_job_event(db, job, 'status', '已复用上传阶段的环境核验' if reused else '运行环境已核验',
                               '本次所需能力：' + ('、'.join(cap for cap in environment.get('requested_capabilities', environment['capabilities'])
                                                       if cap in environment['capabilities']) or '基础 Python 环境'),
                               status='succeeded', data={'capabilities': environment['capabilities'],
+                                                       'probe_source': 'prepared_image' if reused else 'sandbox',
                                                        'requested_capabilities': environment.get('requested_capabilities', []),
                                                        'image_id': environment.get('image_id')})
                 dependencies = environment.get('prepared_dependencies') or {}

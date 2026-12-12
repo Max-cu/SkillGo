@@ -11,7 +11,8 @@ from typing import Any
 from .config import settings
 
 
-def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delivery_only: bool) -> str:
+def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delivery_only: bool,
+                             workflows: bool = True) -> str:
     multi = len(contexts) > 1
     skill_flow = not multi and bool(getattr(job, "follow_skill_flow", False))
     primary_root = str(contexts[0]["root"])
@@ -116,6 +117,10 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
                         "fulfilling that phase. It may share a turn with known ordered operations.")
     else:
         sections.append("Single-Skill execution:\nThe complete approved Skill is loaded below. "
+                        "Follow its applicable steps in order. Prefer its supplied scripts, exact commands, "
+                        "templates and checks to a custom replacement. Do not invent extra phases. "
+                        "Read the named reference for the current step before acting on it. "
+                        "If planning is required, map the outline to the Skill's own phases. "
                         "When its work and checks are done, call finish directly; the platform marks "
                         "the Skill complete after accepting deliverables. No separate complete_skill is needed.")
 
@@ -148,10 +153,10 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
     sections.append(
         "Declared Skill workflows:\nselected_skills.stage_contracts come only from approved instructions. "
         "Reading a declared stage guide supplies its required references together; ordinary reads remain "
-        "paginated. When prerequisites are ready, run_skill_workflow may run an available workflow's "
+        "paginated." + (" When prerequisites are ready, run_skill_workflow may run an available workflow's "
         "original commands and checks in sequence. It stops on failure and preserves completed command "
         "progress. Inspect diagnostics before retrying; an export may already exist. This shortcut does "
-        "not replace creative work or add acceptance checks."
+        "not replace creative work or add acceptance checks." if workflows else "")
     )
     if delivery_only:
         sections.append(
@@ -161,7 +166,8 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
             "after the Skill is fulfilled. Acceptance confirms readable regular files and safe delivery, "
             "not content or layout correctness.\n"
             "Final-group delivery is optional: when all remaining generation, Skill checks and cleanup "
-            "are known, one command/run_python/write_file/write_json/run_commands/run_skill_workflow "
+            "are known, one command/run_python/write_file/write_json/run_commands"
+            + ("/run_skill_workflow " if workflows else " ") +
             'may include delivery={"summary":"truthful result","artifacts":["exact absolute path"]}. '
             "Call it alone. Every declared file must be nonempty and created or changed by that group. "
             "On success the platform receives the files and finishes without another model turn. "
@@ -175,7 +181,8 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
             "with exact original artifact paths, including Skill exports. The platform collects them; "
             "do not manually copy or create dummy files. "
             "For PPTX-only delivery, complete the Skill's stage checks when their inputs exist. "
-            "Use run_skill_workflow when the approved stage catalog supplies the final export sequence. "
+            + ("Use run_skill_workflow when the approved stage catalog supplies the final export sequence. "
+               if workflows else "") +
             "After cleanup, pass only the final PPTX paths and expected_slide_count for one deck with an exact target. "
             "The platform checks the PPTX structure and slide count. Omit argv, extra scripts, intermediate files and text checks. "
             "For all other deliveries, run one concentrated read-only verification "
@@ -208,10 +215,11 @@ def build_execution_protocol(job: Any, contexts: list[dict[str, Any]], *, delive
         {"action": "command", "argv": ["python3", "scripts/build.py"], "cwd": primary_root, "reason": "Execute Skill"},
         {"action": "run_python", "code": "complete Python source", "args": [], "cwd": primary_root, "reason": "Process inputs"},
         {"action": "run_commands", "commands": [{"argv": ["python3", "scripts/check.py"], "cwd": primary_root}], "reason": "Run known commands"},
-        {"action": "run_skill_workflow", "skill_index": 1, "workflow_id": "exact catalog ID", "reason": "Run ready workflow"},
         {"action": "inspect_image", "path": "/workspace/work/page.png", "question": "Check the requested layout"},
         {"action": "inspect_document", "path": "/workspace/input/scan.pdf", "intent": "structure"},
     ]
+    if workflows:
+        examples.append({"action": "run_skill_workflow", "skill_index": 1, "workflow_id": "exact catalog ID", "reason": "Run ready workflow"})
     if multi:
         examples.extend([
             {"action": "read_skill", "skill_index": 1, "reason": "Load current phase"},

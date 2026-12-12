@@ -638,9 +638,16 @@ class OpenAICompatibleGateway:
         self._native_tools_available = self.connection.native_tools
         self.agent_tools = SANDBOX_AGENT_TOOLS
 
-    def without_plan_tool(self) -> "OpenAICompatibleGateway":
+    def for_sandbox(self, *, plan_required: bool, fixed: bool, workflows: bool,
+                    single_skill: bool = False, upgrades: bool = True) -> "OpenAICompatibleGateway":
+        """Keep the schema stable across a job and local to this request chain."""
+        unavailable = {name for name, enabled in (
+            ("update_plan", plan_required), ("run_fixed_skill", fixed), ("run_skill_workflow", workflows),
+            ("read_skill", not single_skill), ("complete_skill", not single_skill),
+            ("request_capability", upgrades), ("request_python_dependencies", upgrades),
+        ) if not enabled}
         gateway = copy(self)
-        gateway.agent_tools = [tool for tool in self.agent_tools if tool["function"]["name"] != "update_plan"]
+        gateway.agent_tools = [tool for tool in self.agent_tools if tool["function"]["name"] not in unavailable]
         return gateway
 
     @property

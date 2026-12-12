@@ -22,7 +22,7 @@ from .durable_checkpoint import (
 )
 
 from .agent_kernel import AgentSession, ToolCallContext, ToolPipeline
-from .agent_protocol import build_execution_protocol
+from .agent_bootstrap import refresh_environment, restored_memory, staged_files, task_environment, task_prefix
 from .agent_policy import AgentExecutionState, PRE_PLAN_INSPECTION_HINT, action_fingerprint, is_reference_path
 from .agent_context import project_context, estimate_tokens
 from .result_memory import recall_result
@@ -325,52 +325,10 @@ def _agent_messages(
     job: WorkflowJob,
     skill_contexts: list[dict[str, Any]],
     file_tree: list[dict],
+    contracts: list[dict] | None = None,
 ) -> list[dict[str, Any]]:
-    primary_root = str(skill_contexts[0]["root"])
-    system = build_execution_protocol(job, skill_contexts, delivery_only=delivery_only_job(job))
-    user = json.dumps(
-        {
-            "job_instruction": job.instruction.strip() or "协调执行所选 Skill，并交付它们承诺的最终产物。",
-            "confirmed_context": (getattr(getattr(job, "memory", None), "data", None) or {}).get("context", []),
-            "clarifications": (getattr(getattr(job, "memory", None), "data", None) or {}).get("answers", []),
-            "structured_message": getattr(
-                job,
-                "message_content",
-                [{"type": "text", "text": job.instruction}],
-            ),
-            "routing_mode": getattr(job, "routing_mode", "legacy"),
-            "input_files": [
-                {
-                    "path": f"/workspace/input/{item.filename}",
-                    "size_bytes": item.size_bytes,
-                    "platform_attachment_analysis": (
-                        getattr(item, "extracted_text", None) or ""
-                    )[:20_000]
-                    if getattr(item, "analysis_mode", None)
-                    else None,
-                    "analysis_mode": getattr(item, "analysis_mode", None),
-                    "analysis_status": getattr(item, "analysis_status", None),
-                }
-                for item in job.input_files
-            ],
-            "selected_skills": [
-                {
-                    "name": item["name"],
-                    "version": item["version"],
-                    "root": item["root"],
-                    "runtime_requirements": item["runtime_requirements"],
-                    "execution_mode": "fixed" if item.get("fixed_execution") else "agent",
-                    "stage_contracts": stage_contracts(item),
-                }
-                for item in skill_contexts
-            ],
-            "primary_skill_root": primary_root,
-            "runtime_environment": (job.memory.data or {}).get('environment') if getattr(job, 'memory', None) else None,
-            "initial_file_tree": file_tree,
-        },
-        ensure_ascii=False,
-    )
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    return task_prefix(job, skill_contexts, file_tree,
+                       delivery_only=delivery_only_job(job), contracts=contracts)
 
 
 def _trim_messages(messages: list[dict[str, Any]], execution_checkpoint: str | None = None) -> list[dict[str, Any]]:
@@ -710,7 +668,7 @@ async def _run_agent_loop(
         expected_versions = [(x['skill_version_id']) for x in job.selected_skills]
         if resume['versions'] != expected_versions or resume['model_name'] != job.model_name:
             raise SandboxRuntimeError('CHECKPOINT_CONFIGURATION_CHANGED', 'Skill/model selection changed since snapshot')
-        messages = resume['messages']
+        messages = list(resume['messages'])
         execution_state = state_from_json(resume['execution_state'])
         execution_state.delivery_only = delivery_only_job(job)
         execution_state.plan_required = not (len(skill_contexts) == 1 and bool(getattr(job, "follow_skill_flow", False)))
@@ -718,7 +676,10 @@ async def _run_agent_loop(
         repeated_action, repeat_count = resume['repeated_action'], resume['repeat_count']
         recoverable_errors, tool_operation_count = resume['recoverable_errors'], resume['tool_operation_count']
         for context, executed in zip(skill_contexts, resume['fixed_executed']): context['fixed_executed'] = executed
-        job.memory.data = {**job.memory.data, **resume['memory']}
+        job.memory.data = restored_memory(job.memory.data, resume['memory'])
+        if task_environment(job):
+            refresh_environment(messages, job, skill_contexts, delivery_only=execution_state.delivery_only,
+                                contracts=contracts)
         db.commit()
         history_note = ('Earlier history was shortened. Use recall_result and workspace evidence; '
                         'do not repeat previously completed operations. '
@@ -730,21 +691,29 @@ async def _run_agent_loop(
         # failure degrades to an empty tree (the agent can still list via tools)
         # instead of aborting the task.
         try:
-            file_tree = await sandbox.list_files("/workspace")
+            if len(skill_contexts) == 1 and task_environment(job).get("probe_source") == "prepared_image":
+                file_tree = staged_files(skill_contexts[0], job.input_files)
+            else:
+                file_tree = await sandbox.list_files("/workspace")
         except SandboxRuntimeError as exc:
             if exc.code != "SANDBOX_LIST_FAILED":
                 raise
             logger.warning("workspace listing unavailable for fresh run job_id=%s: %s", job.id, exc)
             file_tree = []
-        messages = _agent_messages(job, skill_contexts, file_tree)
+        messages = _agent_messages(job, skill_contexts, file_tree, contracts)
         if not execution_state.plan_required:
             add_job_event(db, job, 'status', '沿用 Skill 既定流程',
                           '已由管理员开启，直接执行 Skill 的步骤',
                           status='succeeded', data={'planning_mode': 'skill_flow'})
             db.commit()
-    if not execution_state.plan_required and isinstance(gateway, OpenAICompatibleGateway):
-        gateway = gateway.without_plan_tool()
+    if isinstance(gateway, OpenAICompatibleGateway):
+        gateway = gateway.for_sandbox(plan_required=execution_state.plan_required,
+                                      fixed=any(c.get("fixed_execution") for c in skill_contexts),
+                                      workflows=any(c["workflows"] for c in contracts),
+                                      single_skill=len(skill_contexts) == 1,
+                                      upgrades=task_environment(job).get("environment_upgrade_supported", True))
     agent_tools = getattr(gateway, "agent_tools", SANDBOX_AGENT_TOOLS)
+    schema_cost = estimate_tokens(agent_tools) if getattr(gateway, '_native_tools_available', False) else 0
     durable = bool(settings.durable_checkpoints_enabled or resume) and isinstance(sandbox, DockerSandbox)
     fence = checkpoint_fence or (lambda: None)
 
@@ -845,8 +814,7 @@ async def _run_agent_loop(
         reasoning_started_at = time.perf_counter()
         projection_started = time.perf_counter() if observe_context_enabled else 0
         budget_diagnostics: dict[str, Any] = {}
-        tool_tokens = (estimate_tokens(agent_tools)
-                       if getattr(gateway, '_native_tools_available', False) else 0)
+        tool_tokens = schema_cost if getattr(gateway, '_native_tools_available', False) else 0
         try:
             model_messages = project_context(messages, checkpoint=execution_state.checkpoint(),
                 skill_contexts=skill_contexts, loaded=execution_state.loaded_skills,
@@ -1300,6 +1268,9 @@ async def _run_agent_loop(
                 if job_cancelled():
                     raise AgentJobCancelled('Workflow job was cancelled')
                 if payload.get('upgraded'):
+                    refresh_environment(messages, job, skill_contexts, delivery_only=execution_state.delivery_only,
+                                        contracts=contracts)
+                    execution_state.mutation_epoch += 1
                     execution_state._observation_cache.clear()
                     execution_state._stable_path_cache.clear()
                     execution_state.observation_accesses.clear()

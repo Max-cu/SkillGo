@@ -11,9 +11,9 @@ from app.agent_context import estimate_tokens, project_context
 from app.agent_policy import AgentExecutionState
 from app.database import SessionLocal
 from app.durable_checkpoint import bounded_snapshot_state, state_to_json, state_from_json
-from app.model_gateway import ModelResult, SANDBOX_AGENT_TOOLS, _parse_agent_tool_response
+from app.model_gateway import ModelResult, SANDBOX_AGENT_TOOLS, _parse_agent_tool_response, OpenAICompatibleGateway
 from app.models import WorkflowJob
-from app.result_memory import MAX_BYTES, MAX_RESULTS, recall_result
+from app.result_memory import MAX_BYTES, MAX_RESULTS, recall_result, compact_exchange
 from app.sandbox_agent_loop import _run_agent_loop, _tool_result
 from app.sandbox_runtime import SandboxCommandResult
 from app.sandbox_tool_registry import validate_agent_action
@@ -121,6 +121,33 @@ def test_large_batch_compacts_only_retrievable_output():
     state.result_memory.clear()
     with pytest.raises(ValueError):
         project_context(messages, result_memory=state.result_memory, **args)
+
+
+def test_identical_output_keeps_its_own_operation_even_after_eviction():
+    state = AgentExecutionState(1)
+    output = {"exit_code": 0, "stdout": "abc" * 5000}
+    history = []
+    for n in [1, 2]:
+        state.record({"action": "command", "argv": [str(n)]}, output, operation=n)
+        history.append({"role": "tool", "tool_call_id": str(n), "content": _tool_result("command", output)})
+    view, count = compact_exchange(history, state.result_memory, 96)
+    assert count == 2
+    assert [json.loads(m["content"])["payload"]["recall_operation"] for m in view] == [1, 2]
+    view, count = compact_exchange(history, state.result_memory[1:], 96)
+    assert count == 1 and view[0] == history[0]
+    assert json.loads(view[1]["content"])["payload"]["recall_operation"] == 2
+
+
+def test_schema_scoped_to_job_keeps_gateway_and_other_jobs_unchanged():
+    gateway = OpenAICompatibleGateway(connection=SimpleNamespace(native_tools=True))
+    regular = gateway.for_sandbox(plan_required=False, fixed=False, workflows=False)
+    full = gateway.for_sandbox(plan_required=True, fixed=True, workflows=True)
+    names = lambda g: {tool["function"]["name"] for tool in g.agent_tools}
+    assert names(gateway) == names(full)
+    assert names(full) - names(regular) == {"update_plan", "run_fixed_skill", "run_skill_workflow"}
+    assert "recall_result" in names(regular)
+    regular._native_tools_available = False
+    assert full._native_tools_available and gateway._native_tools_available
 
 
 def test_oversized_snapshot_keeps_whole_turns_and_original_state():

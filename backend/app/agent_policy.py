@@ -1027,8 +1027,8 @@ class AgentExecutionState:
             # A long read-only inspection can otherwise grow without limit
             # because the epoch only advances on a workspace change.
             key = (self.mutation_epoch, fingerprint)
+            self._observation_cache.pop(key, None)
             if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= 128 * 1024:
-                self._observation_cache.pop(key, None)
                 self._observation_cache[key] = deepcopy(payload)
                 while len(self._observation_cache) > 32:
                     self._observation_cache.pop(next(iter(self._observation_cache)))

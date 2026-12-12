@@ -53,7 +53,11 @@ def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tu
     """
     if not entries:
         return exchange, 0
-    available = {(entry["tool"], entry["text"]): entry["operation"] for entry in entries}
+    # Multiple children may produce byte-identical output. Match them backwards
+    # in execution order. An evicted copy must never borrow another operation.
+    available: dict[tuple[str, str], list[int]] = {}
+    for entry in entries:
+        available.setdefault((entry["tool"], entry["text"]), []).append(entry["operation"])
     count = 0
 
     def compact(tool: str, payload: object):
@@ -61,9 +65,10 @@ def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tu
         if tool not in RECALL_TOOLS or not isinstance(payload, dict):
             return payload
         key = (tool, json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-        operation = available.get(key)
-        if operation is None:
+        matches = available.get(key)
+        if not matches:
             return payload
+        operation = matches.pop()
         shortened = dict(payload)
         for field in ("stdout", "stderr"):
             value = payload.get(field)
@@ -77,7 +82,7 @@ def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tu
         return shortened
 
     view = []
-    for message in exchange:
+    for message in reversed(exchange):
         content = message.get("content")
         if message.get("role") in ("tool", "user") and isinstance(content, str) and content.startswith('{"tool_result":'):
             try:
@@ -88,7 +93,7 @@ def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tu
             before = count
             tool, payload = result.get("tool_result"), result.get("payload")
             if tool in ("run_commands", "run_skill_workflow") and isinstance(payload, dict):
-                for item in payload.get("results") or []:
+                for item in reversed(payload.get("results") or []):
                     if isinstance(item, dict) and isinstance(item.get("tool"), str):
                         item["payload"] = compact(item["tool"], item.get("payload"))
             elif isinstance(tool, str):
@@ -96,4 +101,5 @@ def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tu
             if count != before:
                 message = {**message, "content": json.dumps(result, ensure_ascii=False)}
         view.append(message)
+    view.reverse()
     return view, count
