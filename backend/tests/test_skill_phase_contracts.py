@@ -148,7 +148,7 @@ class Observed(Exception):
     pass
 
 
-def run_case(client,user_headers,monkeypatch,actions,inspect,*,with_plan=True,fail_once=None,cancel_after=None,guide=GUIDE):
+def run_case(client,user_headers,monkeypatch,actions,inspect,*,with_plan=True,fail_once=None,cancel_after=None,guide=GUIDE,flow=False):
     from app.database import SessionLocal
     from app.models import WorkflowJob
     from test_workflow_jobs import create_version,sandbox_skill_zip
@@ -161,7 +161,7 @@ def run_case(client,user_headers,monkeypatch,actions,inspect,*,with_plan=True,fa
     class Sandbox(MemorySandbox):
         def __init__(self):
             super().__init__();self.reads=[];self.failed=False
-            for name,size in [('design',5618),('style',17009),('build',5000),('export',4000)]:
+            for name,size in [('design',73356 if flow else 5618),('style',17009),('build',5000),('export',4000)]:
                 self.files[ROOT+'/references/'+name+'.md']=('R'*size).encode()
             self.files[ROOT+'/assets/sample.txt']=b'mutable generated text'*50
 
@@ -211,6 +211,8 @@ def run_case(client,user_headers,monkeypatch,actions,inspect,*,with_plan=True,fa
 
     with SessionLocal() as db:
         job=db.get(WorkflowJob,job_id)
+        if flow:
+            job.follow_skill_flow = True
         with pytest.raises(AgentJobCancelled if cancel_after else Observed):
             asyncio.run(_run_agent_loop(db,job,sandbox,skill_contexts=[context(guide)],gateway=Gateway(),job_cancelled=lambda:cancelled))
         if cancel_after: assert len(sandbox.calls)==cancel_after
@@ -240,6 +242,29 @@ def test_ordinary_sampling_stays_paginated(client,user_headers,monkeypatch):
 
 
 WORKFLOW={'action':'run_skill_workflow','skill_index':1,'workflow_id':'steps-3-4','reason':'Execute declared fixed stages'}
+
+
+@pytest.mark.parametrize('reread', [False, True])
+def test_large_guide_handoff_and_explicit_reread(client, user_headers, monkeypatch, reread):
+    guide = GUIDE.replace('Step 1:', 'Step 2:').replace('按需查阅', '运行 `scripts/validators/check_design.py`。\n按需查阅')
+    path = ROOT + '/references/design.md'
+    read = {'action': 'read_file', 'path': path}
+    actions = [read, {'action': 'command', 'argv': ['python3', 'scripts/validators/check_design.py'],
+                      'cwd': ROOT, 'reason': 'Check design'}, WORKFLOW]
+    if reread:
+        actions.append(read)
+
+    def inspect(replies, messages, sandbox):
+        assert replies[1]['exit_code'] == 0
+        assert replies[0]['phase_references'][0]['content'] == 'R' * 17009
+        assert replies[2]['ok']
+        if reread:
+            assert replies[-1]['content'] == sandbox.files[path].decode()
+            assert path in available_reference_paths(messages)
+        else:
+            assert replies[0]['stage_guide_folded'] and 'content' not in replies[0]
+            assert path not in available_reference_paths(messages)
+    run_case(client, user_headers, monkeypatch, actions, inspect, with_plan=False, guide=guide, flow=True)
 
 
 def test_workflow_loads_full_guides_and_all_commands_without_intermediate_model_calls(client,user_headers,monkeypatch):

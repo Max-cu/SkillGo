@@ -205,8 +205,10 @@ export function ModelSettingsPage() {
               {capabilities.includes("chat") && <>
                 <label>推理参数适配<select value={agentOptions.adapter} onChange={(event) => setAgentOptions({ ...agentOptions, adapter: event.target.value as "compatible" | "openai_reasoning" })}><option value="compatible">通用兼容接口</option><option value="openai_reasoning">OpenAI 推理模型</option></select></label>
                 <label>推理强度<select value={agentOptions.reasoning_effort || ""} onChange={(event) => setAgentOptions({ ...agentOptions, reasoning_effort: event.target.value || null })}><option value="">服务默认</option>{["low", "medium", "high", "xhigh", "max"].map((value) => <option key={value}>{value}</option>)}</select><small>仅为支持此参数的模型设置；启用后不发送 Temperature。</small></label>
-                <label>上下文预算<input type="number" min={16000} max={1100000} value={agentOptions.context_tokens} onChange={(event) => setAgentOptions({ ...agentOptions, context_tokens: Number(event.target.value) })} /></label>
-                <label>单次输出预算<input type="number" min={1000} max={128000} value={agentOptions.max_output_tokens} onChange={(event) => setAgentOptions({ ...agentOptions, max_output_tokens: Number(event.target.value) })} /><small>应低于上下文预算，并为输入至少保留 8000 token。</small></label>
+                <label>上下文总窗口（tokens）<input type="number" min={16000} max={1100000} value={agentOptions.context_tokens} onChange={(event) => setAgentOptions({ ...agentOptions, context_tokens: Number(event.target.value) })} /><small>填写接口支持的输入和输出总量。</small></label>
+                <label>单轮输出上限（tokens）<input type="number" min={1000} max={128000} value={agentOptions.max_output_tokens} onChange={(event) => setAgentOptions({ ...agentOptions, max_output_tokens: Number(event.target.value) })} /><small>{agentOptions.context_tokens - agentOptions.max_output_tokens >= 8000 ?
+                  "预留后，每轮输入可用 " + (agentOptions.context_tokens - agentOptions.max_output_tokens).toLocaleString("zh-CN") + " tokens。实际输出按需生成。" :
+                  "请为输入至少保留 8,000 tokens。"}</small></label>
               </>}
               <label>超时时间（秒，0=不限）<input type="number" min={0} max={3600} value={timeoutSeconds} onChange={(event) => setTimeoutSeconds(Number(event.target.value))} /><small>0 表示不设单轮总预算，仅受首响应/流停滞检测约束。</small></label>
               {apiFormat === "openai" && <label>Temperature<input type="number" min={0} max={2} step={0.1} value={temperature} onChange={(event) => setTemperature(Number(event.target.value))} /></label>}

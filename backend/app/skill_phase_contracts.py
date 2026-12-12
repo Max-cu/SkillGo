@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+from collections import Counter
 from pathlib import PurePosixPath
 
 _HEADER = re.compile(r'^#{1,6}\s+(?:Step|Phase|阶段)\s+(\d+)\s*[:：]\s*(.+)$', re.I)
@@ -47,7 +48,33 @@ def _literal_command(value):
     return ['python3', *argv[1:]]
 
 
-def stage_contracts(context):
+_CHECK = re.compile(r'(?:python3?\s+)?(scripts/validators/(?:check|verify|validate)_[\w-]+\.py)(?:\s+.*)?')
+
+
+def _handoffs(sections, groups):
+    """Observe explicitly listed validators. Never authorize or schedule commands."""
+    numbers = [section['number'] for section in sections]
+    if numbers != sorted(set(numbers)):
+        return {}
+    checks = []
+    for section in sections:
+        paths = [match[1] for line in section['lines'] for value in _TICK.findall(line)
+                 if (match := _CHECK.fullmatch(value))]
+        checks.append(paths)
+    uses = Counter(path for paths in checks for path in set(paths))
+    references = Counter(path for refs in groups.values() for path in refs)
+    primaries = Counter(section.get('primary') for section in sections)
+    pairs = {}
+    for current, following, paths in zip(sections, sections[1:], checks):
+        primary, target = current.get('primary'), following.get('primary')
+        if (paths and uses[paths[-1]] == 1 and primary and target
+                and following['number'] == current['number'] + 1
+                and primaries[primary] == primaries[target] == references[primary] == references[target] == 1):
+            pairs[paths[-1]] = (primary, target)
+    return pairs
+
+
+def stage_contracts(context, *, handoffs=None):
     root = context.get('root', '')
     guide = context.get('skill_md', '')
     if (not isinstance(guide, str) or not isinstance(root,str) or not PurePosixPath(root).is_absolute()
@@ -98,6 +125,7 @@ def stage_contracts(context):
             fixed.append(None)
             continue
         groups[refs[0]] = refs
+        section['primary'] = refs[0]
         required.extend(path for path in refs if path not in required)
         commands = []
         for line in lines:
@@ -129,6 +157,8 @@ def stage_contracts(context):
             fixed.append(None)
             continue
         fixed.append({**section, 'references': refs, 'commands': commands})
+    if handoffs is not None:
+        handoffs.update(_handoffs(sections, groups))
     # Resolve an explicit trailing "run `name.py`" only if its argv is already
     # declared unambiguously elsewhere in this approved guide (e.g. cleanup).
     known = {}

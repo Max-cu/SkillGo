@@ -6,6 +6,7 @@ import hashlib
 from typing import Any
 from .skill_phase_contracts import reference_payloads
 from .result_memory import compact_exchange, result_index
+from .stage_context import StageContext
 
 
 def _json_size(value: object) -> int:
@@ -96,6 +97,7 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
                     deduplicate_references: bool = True,
                     result_memory: list[dict] | None = None,
                     exchange_index: ExchangeIndex | None = None,
+                    stage_context: StageContext | None = None,
                     diagnostics: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     pinned = messages[:2]
     # Single-Skill instructions already live in the pinned system message.
@@ -122,6 +124,11 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
     starts = (exchange_index or ExchangeIndex()).update(messages)
     latest_start = starts[-1] if starts else len(messages)
     latest = messages[latest_start:]
+    guides = stage_context.replacements(messages, latest_start) if stage_context else []
+    if guides:
+        messages = messages.copy()
+        for guide in guides:
+            messages[guide.index] = guide.message
     reserve = initial_exchange_reserve if not latest else 0
     # With json.dumps' default ", " separator, joining non-empty JSON arrays
     # adds exactly their byte lengths (the two brackets become ", "). Keep
@@ -248,6 +255,12 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
             memory, recall = trial, candidate
     projected = [*history, memory]
     if diagnostics is not None:
+        visible_guides = [g for g in guides if g.index >= starts[first]]
+        if visible_guides:
+            diagnostics.update(
+                folded_stage_guides=len(visible_guides),
+                stage_tokens_saved_estimate=sum(g.saved_bytes for g in visible_guides) // 2,
+            )
         diagnostics.update({
             'state_estimated_tokens': estimate_tokens([memory]),
             'request_estimated_tokens': estimate_tokens(projected) + tool_tokens,

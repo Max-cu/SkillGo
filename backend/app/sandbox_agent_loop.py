@@ -27,7 +27,8 @@ from .agent_policy import AgentExecutionState, PRE_PLAN_INSPECTION_HINT, action_
 from .agent_context import ExchangeIndex, estimate_tokens, project_context
 from .result_memory import recall_result
 from .context_observation import safe_observe_context, provider_usage
-from .skill_phase_contracts import stage_contracts, available_reference_paths, expand_reference_actions
+from .skill_phase_contracts import stage_contracts, available_reference_paths, expand_reference_actions, reference_payloads
+from .stage_context import StageContext
 from .workflow_tools import run_verifier, snapshot_step_files, effective_instruction
 from .artifact_collection import receive_declared_artifacts, delivery_only_job
 from .workflow_delivery import (
@@ -563,20 +564,9 @@ def _observation_in_context(payload: object, messages: list[dict[str, Any]]) -> 
             body = json.loads(content)
         except ValueError:
             continue
-        if not isinstance(body, dict) or body.get('tool_result') not in {'read_file', 'read_files', 'run_skill_workflow'}:
-            continue
-        result = body.get('payload')
-        if not isinstance(result, dict):
-            continue
-        candidates = [result]
-        children = result.get('results')
-        phases = result.get('phase_references')
-        candidates.extend(item.get('payload') for item in (children if isinstance(children, list) else [])
-                          if isinstance(item, dict) and item.get('tool') == 'read_file')
-        candidates.extend(phases if isinstance(phases, list) else [])
-        if any(isinstance(item, dict) and item.get('ok') is not False
+        if any(item.get('ok') is not False
                and item.get('path') == payload.get('path')
-               and item.get('content') == payload['content'] for item in candidates):
+               and item.get('content') == payload['content'] for item in reference_payloads(body)):
             return True
     return False
 
@@ -602,7 +592,10 @@ async def _run_agent_loop(
         for context in skill_contexts
         if context.get("extract_root")
     }
-    contracts = [stage_contracts(context) for context in skill_contexts]
+    single_flow = len(skill_contexts) == 1 and bool(getattr(job, 'follow_skill_flow', False))
+    handoffs = {} if single_flow else None
+    contracts = [stage_contracts(context, handoffs=handoffs) for context in skill_contexts]
+    stages = StageContext(skill_root, contracts[0]['groups'], handoffs) if handoffs else None
     required_reference_paths = {path for contract in contracts for path in contract['required']
                                 if is_reference_path(path, reference_roots)}
     # For fresh runs the workspace listing seeds the model's context. Resumed
@@ -628,7 +621,7 @@ async def _run_agent_loop(
     db.commit()
     execution_state = AgentExecutionState(
         skill_count=len(skill_contexts),
-        plan_required=not (len(skill_contexts) == 1 and bool(getattr(job, "follow_skill_flow", False))),
+        plan_required=not single_flow,
         # Explicit user references remain ordered; automatic tasks use the plan dependencies.
         ordered_skills=len(skill_contexts) > 1 and job.routing_mode != "automatic",
         loaded_skills={1} if len(skill_contexts) == 1 else set(),
@@ -814,7 +807,7 @@ async def _run_agent_loop(
         db.commit()
         reasoning_started_at = time.perf_counter()
         projection_started = time.perf_counter() if observe_context_enabled else 0
-        budget_diagnostics: dict[str, Any] = {}
+        budget_diagnostics = {key: budget_snapshot[key] for key in ('context_tokens', 'max_output_tokens')}
         tool_tokens = schema_cost if getattr(gateway, '_native_tools_available', False) else 0
         try:
             model_messages = project_context(messages, checkpoint=execution_state.checkpoint(),
@@ -822,7 +815,8 @@ async def _run_agent_loop(
                 completed=execution_state.completed_skill_indexes,
                 max_tokens=input_budget, tool_tokens=tool_tokens,
                 result_memory=execution_state.result_memory,
-                exchange_index=exchange_index, initial_exchange_reserve=2048, diagnostics=budget_diagnostics)
+                exchange_index=exchange_index, stage_context=stages,
+                initial_exchange_reserve=2048, diagnostics=budget_diagnostics)
         except ValueError as exc:
             reasoning_event.status = 'failed'
             reasoning_event.detail = str(exc)
@@ -1003,9 +997,14 @@ async def _run_agent_loop(
             reasoning_event.data["model_requests"] = list(result.model_requests)
         if action_feedback:
             reasoning_event.data["error_code"] = "MODEL_ACTION_NAME_INVALID"
-        if observe_context_enabled:
-            reasoning_event.data = {**reasoning_event.data, 'turn_timing': dict(turn_timing),
-                                    'provider_usage': provider_usage(result.token_usage)}
+        usage = provider_usage(result.token_usage)
+        output = result.assistant_message if result.assistant_message is not None else result.output
+        reasoning_event.data = {
+            **reasoning_event.data,
+            'output_estimated_tokens': estimate_tokens(output),
+            **({'provider_usage': usage} if observe_context_enabled or usage['available'] else {}),
+            **({'turn_timing': dict(turn_timing)} if observe_context_enabled else {}),
+        }
 
         if result.assistant_message is not None:
             messages.append(result.assistant_message)
@@ -1629,6 +1628,10 @@ async def _run_agent_loop(
                     payload = _command_result_payload(
                         command_result, timeout_seconds=command_timeout
                     )
+                    if stages and not batch:
+                        check = stages.validator(argv, str(action.get('cwd') or skill_root))
+                        if check:
+                            payload['stage_check'] = check
                     payload = await capture_failure_diagnostics(payload, sandbox=sandbox,
                         cwd=str(action.get('cwd') or skill_root), secrets=diagnostic_secrets)
                     if command_result.timed_out:
