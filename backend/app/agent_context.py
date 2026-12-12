@@ -7,6 +7,7 @@ from typing import Any
 from .skill_phase_contracts import reference_payloads
 from .result_memory import compact_exchange, result_index
 from .stage_context import StageContext
+from .directory_listing import compact_listing
 
 
 def _json_size(value: object) -> int:
@@ -19,45 +20,46 @@ def estimate_tokens(value: object) -> int:
     return _json_size(value) // 2 + 1
 
 
-def _deduplicate_reference_shelf(shelf, retained_messages):
-    """Remove only an identical full reference copy already in native history.
-
-    Original history and checkpoint data are never edited. If history was
-    dropped, changed, partial, mutable, or legacy/unrecognized, keep the full
-    shelf entry. This does not summarize instructions or trim extra exchanges.
-    """
-    references = {}
-    for message in retained_messages:
-        if message.get('role') != 'tool' or not isinstance(message.get('content'), str):
+def _reference_keys(message: dict) -> list[tuple[str, str]]:
+    """Only complete immutable reads with a matching content digest qualify."""
+    content = message.get('content')
+    if message.get('role') != 'tool' or not isinstance(content, str):
+        return []
+    try:
+        payloads = reference_payloads(json.loads(content))
+    except (ValueError, TypeError, RecursionError):
+        return []
+    keys = []
+    for payload in payloads:
+        path, text = payload.get('path'), payload.get('content')
+        if (payload.get('reference') is not True or payload.get('ok') is False
+                or payload.get('truncated') or payload.get('offset', 0) != 0
+                or not (payload.get('complete') is True or payload.get('retained') is True)
+                or not isinstance(path, str) or not isinstance(text, str)):
             continue
         try:
-            result = json.loads(message['content'])
-        except (ValueError, TypeError):
+            digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        except UnicodeEncodeError:
             continue
-        if not isinstance(result, dict):
-            continue
-        payloads = reference_payloads(result)
-        for payload in payloads:
-            if (not isinstance(payload, dict) or payload.get('reference') is not True
-                    or not (payload.get('complete') is True or payload.get('retained') is True)
-                    or not isinstance(payload.get('path'), str) or not isinstance(payload.get('content'), str)):
-                continue
-            text = payload['content']
-            try:
-                digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
-            except UnicodeEncodeError:
-                continue
-            if payload.get('sha256') not in (None, digest):
-                continue
-            references[(payload['path'], text, digest)] = message.get('tool_call_id')
+        if payload.get('sha256') in (None, digest):
+            keys.append((path, digest))
+    return keys
+
+
+def _deduplicate_reference_shelf(shelf, retained_messages, *, keys_for=_reference_keys):
+    """Deduplicate only against references actually visible in the current view."""
+    references = {key: message.get('tool_call_id')
+                  for message in retained_messages if message.get('role') == 'tool'
+                  for key in keys_for(message)}
     view = []
     removed = 0
     removed_chars = 0
     for entry in shelf:
         text = entry.get('content')
-        key = (entry.get('path'), text, entry.get('sha256'))
+        key = (entry.get('path'), entry.get('sha256'))
         if (isinstance(text, str) and isinstance(entry.get('path'), str)
-                and isinstance(entry.get('sha256'), str) and key in references):
+                and isinstance(entry.get('sha256'), str) and key in references
+                and hashlib.sha256(text.encode('utf-8')).hexdigest() == entry['sha256']):
             metadata = {k: v for k, v in entry.items() if k != 'content'}
             metadata.update(content_in_retained_tool_history=True,
                             history_tool_call_id=references[key])
@@ -77,15 +79,37 @@ class ExchangeIndex:
         self._source: list[dict] | None = None
         self._length = 0
         self._starts: list[int] = []
+        self._prices: dict[int, tuple[dict, int]] = {}
+        self._keys: dict[int, tuple[dict, list]] = {}
+        self.listings: dict[int, tuple[dict, int]] = {}
+
+    def price(self, index: int, message: dict) -> int:
+        # A new view of a stage guide replaces the cached price at its offset.
+        cached = self._prices.get(index)
+        if cached is None or cached[0] is not message:
+            cached = self._prices[index] = (message, _json_size([message]))
+        return cached[1]
+
+    def keys_for(self, message: dict) -> list:
+        key = id(message)
+        if key not in self._keys:
+            self._keys[key] = (message, _reference_keys(message))
+        return self._keys[key][1]
 
     def update(self, messages: list[dict]) -> list[int]:
         if messages is not self._source or len(messages) < self._length:
             self._source = messages
             self._length = 0
             self._starts = []
+            self._prices.clear()
+            self._keys.clear()
+            self.listings.clear()
         for i in range(max(2, self._length), len(messages)):
             if i == 2 or messages[i].get("role") == "assistant":
                 self._starts.append(i)
+            listing = compact_listing(messages[i])
+            if listing is not messages[i]:
+                self.listings[i] = (listing, _json_size(messages[i]) - _json_size(listing))
         self._length = len(messages)
         return self._starts
 
@@ -121,14 +145,17 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
 
     memory = memory_message([], [])
     # Drop complete exchanges, never edit native assistant reasoning/tool fields.
-    starts = (exchange_index or ExchangeIndex()).update(messages)
+    index = exchange_index or ExchangeIndex()
+    starts = index.update(messages)
     latest_start = starts[-1] if starts else len(messages)
-    latest = messages[latest_start:]
     guides = stage_context.replacements(messages, latest_start) if stage_context else []
-    if guides:
+    if guides or index.listings:
         messages = messages.copy()
+        for offset, (listing, _) in index.listings.items():
+            messages[offset] = listing
         for guide in guides:
             messages[guide.index] = guide.message
+    latest = messages[latest_start:]
     reserve = initial_exchange_reserve if not latest else 0
     # With json.dumps' default ", " separator, joining non-empty JSON arrays
     # adds exactly their byte lengths (the two brackets become ", "). Keep
@@ -181,7 +208,7 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
     candidates = [entry for entry in shelf_entries if isinstance(entry, dict)]
     # The latest exchange is mandatory, so its duplicate reference bytes can
     # be made available to other guides and exchanges before packing history.
-    priced, _, _ = (_deduplicate_reference_shelf(candidates, latest)
+    priced, _, _ = (_deduplicate_reference_shelf(candidates, latest, keys_for=index.keys_for)
                     if deduplicate_references and candidates else (candidates, 0, 0))
     priced_shelf = []
     for entry, price in reversed(list(zip(candidates, priced))):
@@ -214,8 +241,8 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         """Keep contiguous complete exchanges. Retry the first miss if state shrinks."""
         state_bytes = _json_size([state_message])
         while first > 0:
-            group = messages[starts[first - 1]:starts[first]]
-            candidate = used + _json_size(group)
+            candidate = used + sum(index.price(i, messages[i])
+                                   for i in range(starts[first - 1], starts[first]))
             if (candidate + state_bytes) // 2 + 1 + tool_tokens > max_tokens:
                 break
             used = candidate
@@ -231,7 +258,7 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
     # Keep the mutable state last so providers can reuse the stable prefix.
     history = history_from(first)
     shelf_view, duplicate_count, duplicate_chars = (
-        _deduplicate_reference_shelf(shelf, history) if deduplicate_references and shelf else (shelf, 0, 0)
+        _deduplicate_reference_shelf(shelf, history, keys_for=index.keys_for) if deduplicate_references and shelf else (shelf, 0, 0)
     )
     memory = memory_message(recent, shelf_view)
     if duplicate_count:
@@ -239,13 +266,30 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         first, history_bytes = pack_earlier(first, history_bytes, memory)
         if first != previous:
             history = history_from(first)
+    # Before discarding an entire exchange, try a recallable excerpt of its
+    # long logs. No changes to already retained replies, including the latest.
+    restored_logs = 0
+    if first and result_memory:
+        start, stop = starts[first - 1], starts[first]
+        if any(m.get('role') in ('tool', 'user') and isinstance(m.get('content'), str)
+               and len(m['content']) > 1024 for m in messages[start:stop]):
+            view, count = compact_exchange(messages[start:], result_memory, 384,
+                                           keep_tail=len(messages) - stop)
+            if count:
+                group = view[:stop - start]
+                candidate = history_bytes + _json_size(group)
+                if (candidate + _json_size([memory])) // 2 + 1 + tool_tokens <= max_tokens:
+                    restored_logs = count
+                    first, history_bytes = pack_earlier(first - 1, candidate, memory)
+                    history = [*pinned, *messages[starts[first]:start], *group,
+                               *messages[stop:latest_start], *latest]
     recall = []
     if result_memory and first:
         # A full context should never lose a complete exchange for the index.
         # Prioritize operations no longer listed in recent observations.
         visible = {item.get("operation") for item in recent}
-        index = result_index(result_memory)
-        for item in sorted(reversed(index), key=lambda i: i["operation"] in visible):
+        recall_index = result_index(result_memory)
+        for item in sorted(reversed(recall_index), key=lambda i: i["operation"] in visible):
             candidate = [item, *recall]
             if len(candidate) > 12:
                 break
@@ -255,7 +299,13 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
             memory, recall = trial, candidate
     projected = [*history, memory]
     if diagnostics is not None:
-        visible_guides = [g for g in guides if g.index >= starts[first]]
+        visible_start = starts[first] if starts else len(messages)
+        listing_bytes = sum(saved for offset, (_, saved) in index.listings.items() if offset >= visible_start)
+        if listing_bytes:
+            diagnostics['listing_tokens_saved_estimate'] = listing_bytes // 2
+        if restored_logs:
+            diagnostics['history_output_excerpts'] = restored_logs
+        visible_guides = [g for g in guides if g.index >= visible_start]
         if visible_guides:
             diagnostics.update(
                 folded_stage_guides=len(visible_guides),
@@ -263,7 +313,7 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
             )
         diagnostics.update({
             'state_estimated_tokens': estimate_tokens([memory]),
-            'request_estimated_tokens': estimate_tokens(projected) + tool_tokens,
+            'request_estimated_tokens': (history_bytes + _json_size([memory])) // 2 + 1 + tool_tokens,
             'dropped_exchange_count': first,
             'retained_exchange_count': len(starts) - first,
             'indexed_result_count': len(recall),

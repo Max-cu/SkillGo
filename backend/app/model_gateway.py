@@ -63,7 +63,8 @@ async def _post_model_reply(connection: ModelConnection, url: str, *, headers: d
         record["duration_ms"] = round((time.perf_counter() - started) * 1000)
     record.update(http_status=response.status_code, outcome="accepted")
     transport = response.extensions.get("model_transport") or {}
-    for key, field in (("attempts", "transport_attempts"), ("first_chunk_ms", "first_chunk_ms")):
+    for key, field in (("attempts", "transport_attempts"), ("first_chunk_ms", "first_chunk_ms"),
+                       ("first_progress_ms", "first_progress_ms")):
         if type(transport.get(key)) is int:
             record[field] = transport[key]
     return response

@@ -48,7 +48,24 @@ def _literal_command(value):
     return ['python3', *argv[1:]]
 
 
-_CHECK = re.compile(r'(?:python3?\s+)?(scripts/validators/(?:check|verify|validate)_[\w-]+\.py)(?:\s+.*)?')
+# Handoffs observe an already executed command. They are independent of the
+# much narrower set of literal commands allowed to create a workflow.
+INTERPRETERS = frozenset({'python', 'python3', 'node', 'bash', 'sh', 'ruby', 'Rscript'})
+_SCRIPT = re.compile(r'(?:[\w.-]+/)*[\w.-]+\.(?:py|js|cjs|mjs|sh|rb|R)')
+_CHECK_NAME = re.compile(r'^(?:check|verify|validate)(?:[_-]|\.)', re.I)
+_CHECK_LINE = re.compile(r'^\s*(?:[-*]\s*)?(?:check|validate|verify|validation|校验|验收|验证)\s*[:：]', re.I)
+
+
+def _declared_check(value, line):
+    words = value.split()
+    if words and words[0] in INTERPRETERS:
+        words = words[1:]
+    if not words or not _SCRIPT.fullmatch(words[0]):
+        return None
+    script = PurePosixPath(words[0])
+    if '..' in script.parts or not (_CHECK_NAME.match(script.name) or _CHECK_LINE.match(line)):
+        return None
+    return str(script)
 
 
 def _handoffs(sections, groups):
@@ -58,8 +75,8 @@ def _handoffs(sections, groups):
         return {}
     checks = []
     for section in sections:
-        paths = [match[1] for line in section['lines'] for value in _TICK.findall(line)
-                 if (match := _CHECK.fullmatch(value))]
+        paths = [path for line in section['lines'] for value in _TICK.findall(line)
+                 if (path := _declared_check(value, line))]
         checks.append(paths)
     uses = Counter(path for paths in checks for path in set(paths))
     references = Counter(path for refs in groups.values() for path in refs)

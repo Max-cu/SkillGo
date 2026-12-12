@@ -124,3 +124,37 @@ def test_only_unique_adjacent_stages_and_actual_validator_path():
     assert not index.validator(['python', CHECK], '/workspace/work')
     assert not index.validator(['python', CHECK, '--help'], ROOT)
     assert not index.validator(['echo', CHECK], ROOT)
+
+
+@pytest.mark.parametrize('tool', ['run_commands', 'run_skill_workflow'])
+@pytest.mark.parametrize('invalid', ['', 'failed', 'skipped', 'incomplete', 'timed_out', 'other_tool'])
+def test_handoff_requires_complete_batch_and_actual_command_result(tool, invalid):
+    result = {'exit_code': 0, 'stage_check': CHECK}
+    child = {'index': 1, 'tool': 'command', 'payload': result}
+    batch = dict(ok=True, results=[child], skipped_indexes=[], requested_count=1, executed_count=1, succeeded_count=1)
+    if invalid == 'failed':
+        batch['ok'] = False
+    elif invalid == 'skipped':
+        batch['skipped_indexes'] = [2]
+    elif invalid == 'incomplete':
+        batch['requested_count'] = 2
+    elif invalid == 'timed_out':
+        result['timed_out'] = True
+    elif invalid == 'other_tool':
+        child['tool'] = 'read_file'
+    messages = transcript()
+    messages[4:6] = exchange('two', tool, batch)
+    view, diagnostics = project(messages, stages())
+    assert diagnostics.get('folded_stage_guides', 0) == int(not invalid)
+    assert view[5] == messages[5]
+
+
+@pytest.mark.parametrize('interpreter,script', [('node', 'qa/reconcile.mjs'), ('Rscript', 'analysis/fit.R'),
+                                               ('bash', 'validate.sh'), ('python', 'tools/metrics.py')])
+def test_explicit_validation_can_be_outside_python_and_workflow_catalog(interpreter, script):
+    guide = GUIDE.replace('运行 `python scripts/validators/check_design.py --pages <n>`',
+                          f'Validation: `{interpreter} {script}`')
+    index = stages(guide)
+    assert index.validator([interpreter, script], ROOT) == script
+    assert not stage_contracts({'root': ROOT, 'skill_md': guide})['workflows']
+    assert project(transcript(check={'stage_check': script}), index)[1]['folded_stage_guides'] == 1

@@ -5,6 +5,29 @@ import "./AgentInsights.css";
 
 type Budget = Record<string, number>;
 const format = (value: number) => value.toLocaleString("zh-CN");
+const elapsed = (ms: number) => ms < 1000 ? format(ms) + " 毫秒" : (ms / 1000).toFixed(2) + " 秒";
+type Timing = { duration_ms?: number; first_chunk_ms?: number; first_progress_ms?: number; transport_attempts?: number };
+function RoundTiming({ data, tools }: { data: WorkflowJobEvent["data"]; tools: WorkflowJobEvent[] }) {
+  const requests: Timing[] = Array.isArray(data.model_requests) ? data.model_requests : [];
+  const transport = data.model_transport as (Timing & { attempts?: number }) | undefined;
+  const single = requests.length === 1 && (requests[0].transport_attempts ?? transport?.attempts ?? 1) === 1;
+  const first = single ? requests[0].first_chunk_ms ?? transport?.first_chunk_ms : null;
+  const progress = single ? requests[0].first_progress_ms ?? transport?.first_progress_ms : null;
+  const timed = tools.filter(tool => typeof tool.data.duration_ms === "number");
+  const hasModelTime = requests.length > 0 && requests.every(request => typeof request.duration_ms === "number");
+  if (!hasModelTime && !timed.length) return null;
+  return <div className="sg-timing">
+    <div className="sg-inspect-line">
+      {hasModelTime && <span>模型请求 <b>{elapsed(requests.reduce((sum, item) => sum + item.duration_ms!, 0))}</b>
+        {requests.length > 1 && "（" + requests.length + " 次）"}</span>}
+      {!!timed.length && <span>工具累计 <b>{elapsed(timed.reduce((sum, tool) => sum + Number(tool.data.duration_ms), 0))}</b></span>}
+    </div>
+    {(first != null || progress != null) && <div className="sg-inspect-line" title="均从请求发出时开始计时。有效生成包括回复、推理内容或工具调用片段。">
+      {first != null && <span>首个数据块 {elapsed(first)}</span>}
+      {progress != null && <span>首次有效生成 {elapsed(progress)}</span>}
+    </div>}
+  </div>;
+}
 function inspect(events: WorkflowJobEvent[]) {
   const rounds = new Map<number, { turn: number; budget: Budget; data: WorkflowJobEvent["data"]; tools: WorkflowJobEvent[] }>();
   for (const event of events) {
@@ -60,16 +83,22 @@ export function AgentInsights({ events, expanded = false }: { events: WorkflowJo
           typeof data.output_estimated_tokens === "number" &&
             <span title="根据保存的回复和工具参数大小估算，可能不含服务端推理。">回复消息估算 {format(data.output_estimated_tokens)} tokens（接口未报告输出）</span>}
       </div>
-      {!!b.folded_stage_guides && <div className="sg-inspect-line">
-        <span>已收起 {b.folded_stage_guides} 份前序阶段说明，可随时回读 · 本轮少传约 {format(b.stage_tokens_saved_estimate)} tokens</span>
+      {(!!b.folded_stage_guides || !!b.listing_tokens_saved_estimate) && <div className="sg-inspect-line">
+        <span>{[b.folded_stage_guides && "已收起 " + b.folded_stage_guides + " 份前序阶段说明，可随时回读",
+          b.listing_tokens_saved_estimate && "已合并重复目录路径"].filter(Boolean).join(" · ")}
+          {" · 本轮少传约 " + format((b.stage_tokens_saved_estimate ?? 0) + (b.listing_tokens_saved_estimate ?? 0)) + " tokens"}</span>
       </div>}
       <div className="sg-inspect-line">
         {b.request_estimated_tokens == null ? "必需内容超出预算，未发起模型请求" :
           <span>保留 {b.retained_exchange_count} 轮 · 移出 {b.dropped_exchange_count} 轮 · 已索引 {b.indexed_result_count ?? 0} 条结果</span>}
-        {!!b.recalled_output_excerpts && <strong>{b.recalled_output_excerpts} 条长输出已提取首尾</strong>}
+        {(!!b.recalled_output_excerpts || !!b.history_output_excerpts) &&
+          <strong>{(b.recalled_output_excerpts ?? 0) + (b.history_output_excerpts ?? 0)} 条长输出已提取首尾</strong>}
+        {typeof b.projection_ms === "number" && <span>上下文整理 {elapsed(b.projection_ms)}</span>}
       </div>
+      <RoundTiming data={data} tools={tools} />
       {tools.map(({ id, data, status }) => <div className="sg-inspect-tool" key={id}>
         <code>{data.operation ? "#" + String(data.operation) + " " : ""}{String(data.tool || "工具")}</code>
+        {typeof data.duration_ms === "number" && <span>{elapsed(data.duration_ms)}</span>}
         <span data-status={status}>{status === "skipped" || data.skipped ? "已跳过" :
           status === "failed" ? "失败" : data.cache_hit ? "复用结果" : status === "succeeded" ?
           data.tool === "recall_result" ? "回查历史" : "已完成" : status === "running" ? "执行中" : status}</span>

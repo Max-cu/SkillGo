@@ -245,17 +245,21 @@ WORKFLOW={'action':'run_skill_workflow','skill_index':1,'workflow_id':'steps-3-4
 
 
 @pytest.mark.parametrize('reread', [False, True])
-def test_large_guide_handoff_and_explicit_reread(client, user_headers, monkeypatch, reread):
+@pytest.mark.parametrize('batch_check', [False, True])
+def test_large_guide_handoff_and_explicit_reread(client, user_headers, monkeypatch, reread, batch_check):
     guide = GUIDE.replace('Step 1:', 'Step 2:').replace('按需查阅', '运行 `scripts/validators/check_design.py`。\n按需查阅')
     path = ROOT + '/references/design.md'
     read = {'action': 'read_file', 'path': path}
-    actions = [read, {'action': 'command', 'argv': ['python3', 'scripts/validators/check_design.py'],
-                      'cwd': ROOT, 'reason': 'Check design'}, WORKFLOW]
+    check = {'argv': ['python3', 'scripts/validators/check_design.py'], 'cwd': ROOT}
+    action = ({'action': 'run_commands', 'commands': [{'argv': ['python3', 'scripts/prepare.py']}, check]}
+              if batch_check else {'action': 'command', **check})
+    actions = [read, action, WORKFLOW]
     if reread:
         actions.append(read)
 
     def inspect(replies, messages, sandbox):
-        assert replies[1]['exit_code'] == 0
+        result = replies[1]['results'][-1]['payload'] if batch_check else replies[1]
+        assert result['exit_code'] == 0 and result['stage_check'] == check['argv'][1]
         assert replies[0]['phase_references'][0]['content'] == 'R' * 17009
         assert replies[2]['ok']
         if reread:

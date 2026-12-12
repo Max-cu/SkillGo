@@ -500,6 +500,34 @@ async def _append_tool_result_with_offload(
     return payload
 
 
+async def _complete_reference(reader, path, window):
+    """Fetch measured, non-overlapping read-only windows in groups of three."""
+    total = window['total_chars']
+    start = len(window['content'])
+    pages = [window['content']]
+    if not start or start >= total:
+        raise SandboxRuntimeError('SANDBOX_READ_FAILED', 'Invalid initial reference window')
+    offsets = range(start, total, 30_000)
+    for i in range(0, len(offsets), 3):
+        group = offsets[i:i+3]
+        # Join all outstanding reads on error. Commit nothing until every
+        # window is consistent and the final window proves EOF.
+        results = await asyncio.gather(
+            *(reader(path, offset=pos, limit=min(30_000, total-pos)) for pos in group),
+            return_exceptions=True,
+        )
+        for pos, page in zip(group, results, strict=True):
+            if isinstance(page, BaseException):
+                raise page
+            end = min(pos + 30_000, total)
+            if (page.get('offset') != pos or page.get('path') != path or page.get('ok') is False
+                    or page.get('total_chars') != total or not isinstance(page.get('content'), str)
+                    or len(page['content']) != end - pos or page.get('eof') is not (end == total)):
+                raise SandboxRuntimeError('SANDBOX_READ_FAILED', 'Reference changed during paginated read')
+            pages.append(page['content'])
+    return ''.join(pages)
+
+
 async def _read_file_payload(sandbox, state, path, roots, *, offset, limit, complete_reference=False,
                              max_complete_chars=60_000):
     """Read text with explicit completeness; auto-finish bounded static refs."""
@@ -514,14 +542,7 @@ async def _read_file_payload(sandbox, state, path, roots, *, offset, limit, comp
         total = window['total_chars']
         if (complete_reference and is_reference_path(path, roots)
                 and offset == 0 and not window['eof'] and total <= max_complete_chars):
-            content = window['content']
-            while len(content) < total:
-                tail = await reader(path, offset=len(content), limit=min(30_000, total-len(content)))
-                if tail['total_chars'] != total or not tail['content']:
-                    raise SandboxRuntimeError('SANDBOX_READ_FAILED', 'Reference changed during paginated read')
-                content += tail['content']
-            if not tail['eof'] or len(content) != total:
-                raise SandboxRuntimeError('SANDBOX_READ_FAILED', 'Reference changed during paginated read')
+            content = await _complete_reference(reader, path, window)
             window = {**window, 'content': content,
                       'limit': total, 'requested_limit': limit,
                       'returned_chars': total, 'eof': True, 'complete': True,
@@ -684,7 +705,11 @@ async def _run_agent_loop(
         # failure degrades to an empty tree (the agent can still list via tools)
         # instead of aborting the task.
         try:
-            if len(skill_contexts) == 1 and task_environment(job).get("probe_source") == "prepared_image":
+            provisioned = getattr(sandbox, 'immutable_workspace_paths', ())
+            if len(skill_contexts) == 1 and (
+                task_environment(job).get("probe_source") == "prepared_image"
+                or (task_environment(job) and skill_contexts[0].get('archive_path') in provisioned)
+            ):
                 file_tree = staged_files(skill_contexts[0], job.input_files)
             else:
                 file_tree = await sandbox.list_files("/workspace")
@@ -806,7 +831,7 @@ async def _run_agent_loop(
         )
         db.commit()
         reasoning_started_at = time.perf_counter()
-        projection_started = time.perf_counter() if observe_context_enabled else 0
+        projection_started = time.perf_counter()
         budget_diagnostics = {key: budget_snapshot[key] for key in ('context_tokens', 'max_output_tokens')}
         tool_tokens = schema_cost if getattr(gateway, '_native_tools_available', False) else 0
         try:
@@ -829,8 +854,9 @@ async def _run_agent_loop(
             db.commit()
             raise SandboxRuntimeError("AGENT_CONTEXT_LIMIT", str(exc)) from exc
         observation = None
+        budget_diagnostics['projection_ms'] = _event_duration_ms(projection_started)
         if observe_context_enabled:
-            turn_timing['context_projection_ms'] = _event_duration_ms(projection_started)
+            turn_timing['context_projection_ms'] = budget_diagnostics['projection_ms']
             observation_started = time.perf_counter()
             observation = safe_observe_context(messages, model_messages, skill_contexts=skill_contexts)
             turn_timing['context_observation_ms'] = _event_duration_ms(observation_started)
@@ -1628,7 +1654,7 @@ async def _run_agent_loop(
                     payload = _command_result_payload(
                         command_result, timeout_seconds=command_timeout
                     )
-                    if stages and not batch:
+                    if stages:
                         check = stages.validator(argv, str(action.get('cwd') or skill_root))
                         if check:
                             payload['stage_check'] = check

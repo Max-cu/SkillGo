@@ -14,5 +14,8 @@
 .sg-meter i:nth-child(4),.sg-legend span:nth-child(4) i{background:#487ead}
 .sg-meter i:nth-child(5),.sg-legend span:nth-child(5) i{background:#9daec8}
 .sg-inspect-tool{border-top:1px solid #e9edf4;margin-top:8px;padding-top:8px}
+.sg-timing{margin-top:10px;background:#f7f9fe;border-radius:8px;padding:8px 10px}
+.sg-timing b{color:#35466a;font-weight:600}
+.sg-inspect-tool code{margin-right:auto}
 .sg-inspect-tool span{color:#0f7768}
 .sg-inspect-tool [data-status=failed],.sg-inspect-tool [data-status=skipped]{color:#a14917}

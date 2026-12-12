@@ -452,11 +452,19 @@ async def execute_sandbox_job(
                 if binding and binding.environment.status in {'failed', 'revoked'}:
                     raise SandboxRuntimeError('SANDBOX_ENVIRONMENT_UNAVAILABLE', 'Skill 环境准备失败或已停用')
             staged_packages: dict[str, bytes] = {}
+            immutable_paths: set[str] = set()
             skill_contexts: list[dict[str, Any]] = []
             for index, version in enumerate(selected_versions, 1):
                 package = storage.read(version.package_path)
+                archive_path = f"skill-packages/{index:02d}.zip"
+                extract_root = f"/workspace/skills/{index:02d}-{version.skill.slug}"
+                # Index package files during the metadata pass. Only these exact
+                # entries are excluded from snapshots, never generated neighbors.
+                immutable_paths.add(f"/workspace/{archive_path}")
                 with zipfile.ZipFile(io.BytesIO(package)) as archive:
                     names = archive.namelist()
+                    immutable_paths.update(f"{extract_root}/{info.filename}"
+                                           for info in archive.infolist() if not info.is_dir())
                 runtime_requirements = (
                     version_runtime_profile(version).get("requirements") or {}
                 )
@@ -483,8 +491,6 @@ async def execute_sandbox_job(
                         "dependency_preparation": "platform",
                         "dependency_files": dependency_files[:50],
                     }
-                archive_path = f"skill-packages/{index:02d}.zip"
-                extract_root = f"/workspace/skills/{index:02d}-{version.skill.slug}"
                 staged_packages[archive_path] = package
                 skill_contexts.append(
                     {
@@ -597,33 +603,6 @@ async def execute_sandbox_job(
                                 "SANDBOX_PACKAGE_SETUP_FAILED",
                                 setup.stderr or f"Could not unpack Skill package: {context['name']}",
                             )
-                # Register the exact immutable file set from the zips so the
-                # workspace snapshot can exclude package content while still
-                # capturing files the agent generates inside the package tree.
-                immutable_paths: set[str] = set()
-                for context in skill_contexts:
-                    # context["archive_path"] is the in-sandbox absolute path
-                    # (/workspace/skill-packages/NN.zip); staged_packages is
-                    # keyed by the workspace-relative name.
-                    archive_in_workspace = str(context["archive_path"])
-                    staged_key = archive_in_workspace
-                    if staged_key.startswith("/workspace/"):
-                        staged_key = staged_key[len("/workspace/"):]
-                    immutable_paths.add(archive_in_workspace)
-                    package = staged_packages.get(staged_key)
-                    if package is None:
-                        logger.warning(
-                            "Skill package missing from stage job_id=%s key=%s",
-                            job.id, staged_key,
-                        )
-                        continue
-                    with zipfile.ZipFile(io.BytesIO(package)) as package_zip:
-                        root = str(context["extract_root"]).rstrip("/")
-                        immutable_paths.update(
-                            f"{root}/{info.filename}"
-                            for info in package_zip.infolist()
-                            if not info.is_dir()
-                        )
                 # User-provided inputs are read-only for the agent and are
                 # re-staged from object storage by provision_inputs, so keep
                 # their bytes out of every turn-boundary snapshot.

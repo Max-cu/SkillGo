@@ -47,7 +47,8 @@ def recall_result(entries: list[dict], action: dict, epoch: int) -> dict:
             "total_chars": len(text), "content": text[start:end]}
 
 
-def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tuple[list[dict], int]:
+def compact_exchange(exchange: list[dict], entries: list[dict], edge: int,
+                     *, keep_tail: int = 0) -> tuple[list[dict], int]:
     """Replace only exact, retrievable command output. Never truncate an instruction,
     tool call, reference, verifier decision, batch cursor or failure code.
     """
@@ -60,7 +61,7 @@ def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tu
         available.setdefault((entry["tool"], entry["text"]), []).append(entry["operation"])
     count = 0
 
-    def compact(tool: str, payload: object):
+    def compact(tool: str, payload: object, *, preserve: bool):
         nonlocal count
         if tool not in RECALL_TOOLS or not isinstance(payload, dict):
             return payload
@@ -69,6 +70,8 @@ def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tu
         if not matches:
             return payload
         operation = matches.pop()
+        if preserve:
+            return payload
         shortened = dict(payload)
         for field in ("stdout", "stderr"):
             value = payload.get(field)
@@ -82,7 +85,10 @@ def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tu
         return shortened
 
     view = []
-    for message in reversed(exchange):
+    for offset, message in enumerate(reversed(exchange)):
+        # Reserve the operations belonging to newer replies first, even if
+        # they are being kept intact. Never borrow a duplicate for an old log.
+        preserve = offset < keep_tail
         content = message.get("content")
         if message.get("role") in ("tool", "user") and isinstance(content, str) and content.startswith('{"tool_result":'):
             try:
@@ -95,9 +101,9 @@ def compact_exchange(exchange: list[dict], entries: list[dict], edge: int) -> tu
             if tool in ("run_commands", "run_skill_workflow") and isinstance(payload, dict):
                 for item in reversed(payload.get("results") or []):
                     if isinstance(item, dict) and isinstance(item.get("tool"), str):
-                        item["payload"] = compact(item["tool"], item.get("payload"))
+                        item["payload"] = compact(item["tool"], item.get("payload"), preserve=preserve)
             elif isinstance(tool, str):
-                result["payload"] = compact(tool, payload)
+                result["payload"] = compact(tool, payload, preserve=preserve)
             if count != before:
                 message = {**message, "content": json.dumps(result, ensure_ascii=False)}
         view.append(message)

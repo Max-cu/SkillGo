@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from .agent_policy import REFERENCE_ENTRY_CAP, is_reference_path
-from .skill_phase_contracts import reference_payloads
+from .skill_phase_contracts import INTERPRETERS, reference_payloads
 
 
 @dataclass(frozen=True)
@@ -66,7 +66,7 @@ class StageContext:
         self._folded: set[str] = set()
 
     def validator(self, argv: list[str], cwd: str) -> str | None:
-        if (len(argv) < 2 or argv[0] not in ('python', 'python3')
+        if (len(argv) < 2 or argv[0] not in INTERPRETERS
                 or any(arg in ('-h', '--help', '--version', '--dry-run') for arg in argv[2:])):
             return None
         script = PurePosixPath(cwd) / argv[1]
@@ -75,6 +75,21 @@ class StageContext:
             if relative in self.handoffs:
                 return relative
         return None
+
+    def _record_check(self, payload, *, batch_ok=True):
+        if not isinstance(payload, dict):
+            return
+        check = payload.get('stage_check')
+        if not isinstance(check, str) or check not in self.handoffs:
+            return
+        source, _ = self.handoffs[check]
+        if (batch_ok and source in self._guides and type(payload.get('exit_code')) is int
+                and payload['exit_code'] == 0 and payload.get('ok') is not False
+                and not any(payload.get(k) for k in ('error_code', 'skipped', 'timed_out'))):
+            self._checked.add(source)
+        else:
+            self._checked.discard(source)
+            self._folded.discard(source)
 
     def _observe(self, index, message):
         if message.get('role') != 'tool' or not isinstance(message.get('content'), str):
@@ -86,17 +101,24 @@ class StageContext:
         payload = body.get('payload') if isinstance(body, dict) else None
         if not isinstance(payload, dict):
             return
-        if body.get('tool_result') == 'command':
-            check = payload.get('stage_check')
-            if isinstance(check, str) and check in self.handoffs:
-                source, _ = self.handoffs[check]
-                if (source in self._guides and payload.get('exit_code') == 0
-                        and payload.get('ok') is not False and not payload.get('error_code')):
-                    self._checked.add(source)
-                else:
-                    self._checked.discard(source)
-                    self._folded.discard(source)
+        tool = body.get('tool_result')
+        if tool == 'command':
+            self._record_check(payload)
             return
+        if tool in ('run_commands', 'run_skill_workflow'):
+            children = payload.get('results')
+            if not isinstance(children, list):
+                return
+            # Only actual runtime results count. A partial or failed batch
+            # invalidates its checks even if an earlier child exited cleanly.
+            batch_ok = (payload.get('ok') is True and not payload.get('skipped_indexes')
+                        and not payload.get('error_code') and payload.get('requested_count')
+                        == payload.get('executed_count') == payload.get('succeeded_count') == len(children))
+            for item in children:
+                if isinstance(item, dict) and item.get('tool') == 'command':
+                    self._record_check(item.get('payload'), batch_ok=batch_ok)
+            if not batch_ok or tool == 'run_commands':
+                return
 
         reads = {item['path']: item for item in reference_payloads(body)
                  if isinstance(item.get('path'), str)}
