@@ -20,6 +20,7 @@ from ..deps import admin_user, current_user
 from ..execution import RunValidationError, execute_instruction_run, validate_input
 from ..model_config_service import DEFAULT_CONFIG_ID, ensure_model_connection_rows, model_connection_from_db, normalize_capabilities, normalize_models
 from ..model_gateway import ModelConnection, ModelGatewayError, OpenAICompatibleGateway, get_model_gateway
+from ..read_options import RUN_READ
 from ..models import (
     Conversation,
     Endpoint,
@@ -199,7 +200,7 @@ def list_runs(
     )
     if user.role in (Role.ADMIN, Role.SUPER_ADMIN):
         statement = select(Run)
-    runs = db.scalars(statement.order_by(Run.created_at.desc()).limit(limit)).all()
+    runs = db.scalars(statement.options(*RUN_READ).order_by(Run.created_at.desc()).limit(limit)).all()
     return [run_read(item) for item in runs]
 
 

@@ -21,6 +21,7 @@ from ..database import get_db
 from ..deps import current_user
 from ..execution_runtime import complete_run, create_conversation_run, fail_run
 from ..model_gateway import ModelGatewayError, OpenAICompatibleGateway, get_model_gateway
+from ..read_options import CONVERSATION_DETAIL
 from ..models import AgentConversation, AgentMessage, AgentMessageFile, User, utcnow
 from ..schemas import (
     AgentConversationCreate,
@@ -284,14 +285,15 @@ def _persist_message_files(
 
 
 def _owned_conversation(
-    db: Session, conversation_id: str, user: User
+    db: Session, conversation_id: str, user: User, *, detail: bool = False
 ) -> AgentConversation:
-    conversation = db.scalar(
-        select(AgentConversation).where(
-            AgentConversation.id == conversation_id,
-            AgentConversation.user_id == user.id,
-        )
+    statement = select(AgentConversation).where(
+        AgentConversation.id == conversation_id,
+        AgentConversation.user_id == user.id,
     )
+    if detail:
+        statement = statement.options(CONVERSATION_DETAIL)
+    conversation = db.scalar(statement)
     if conversation is None:
         raise HTTPException(status_code=404, detail="工作台会话不存在")
     return conversation
@@ -465,7 +467,7 @@ def get_agent_conversation(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> AgentConversationDetail:
-    return _conversation_detail(_owned_conversation(db, conversation_id, user))
+    return _conversation_detail(_owned_conversation(db, conversation_id, user, detail=True))
 
 
 @router.patch(

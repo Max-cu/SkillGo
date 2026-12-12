@@ -11,7 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTT
 from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from ..attachment_analysis import (
     AttachmentAnalysis,
@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 from ..runtime_profile import version_runtime_profile
 from ..schemas import ArtifactRead, Message, WorkflowJobRead, WorkflowJobPage, WorkflowJobProgress
 from ..security import verify_endpoint_key
+from ..read_options import JOB_READ
 from ..services import add_audit, resolve_endpoint_version
 from ..storage import storage
 from ..workflow_execution import add_job_event, execute_instruction_job_background, set_step
@@ -50,9 +51,12 @@ router = APIRouter(tags=["workflow-jobs"])
 MAX_JOB_SKILLS = 5
 
 
-def _owned_job(db: Session, job_id: str, user: User) -> WorkflowJob:
-    job = db.get(WorkflowJob, job_id)
-    if job is None or job.user_id != user.id:
+def _owned_job(db: Session, job_id: str, user: User, *, detail: bool = False) -> WorkflowJob:
+    statement = select(WorkflowJob).where(WorkflowJob.id == job_id, WorkflowJob.user_id == user.id)
+    if detail:
+        statement = statement.options(*JOB_READ)
+    job = db.scalar(statement)
+    if job is None:
         raise HTTPException(status_code=404, detail="Workflow job not found")
     return job
 
@@ -1295,7 +1299,7 @@ def list_workflow_jobs(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> list[WorkflowJobRead]:
-    statement = select(WorkflowJob).where(WorkflowJob.user_id == user.id)
+    statement = select(WorkflowJob).options(*JOB_READ).where(WorkflowJob.user_id == user.id)
     if skill_id:
         statement = statement.where(WorkflowJob.skill_id == skill_id)
     jobs = db.scalars(statement.order_by(WorkflowJob.created_at.desc()).limit(min(max(limit, 1), 100))).all()
@@ -1358,7 +1362,7 @@ def workflow_progress(
         raise HTTPException(422, "watch must refer to a previously received event")
     changed = or_(JobEvent.sequence > after, JobEvent.sequence.in_(watch or []))
     job = db.scalar(select(WorkflowJob).where(WorkflowJob.id == job_id, WorkflowJob.user_id == user.id)
-                    .options(selectinload(WorkflowJob.events.and_(changed))))
+                    .options(joinedload(WorkflowJob.memory), selectinload(WorkflowJob.events.and_(changed))))
     if job is None:
         raise HTTPException(404, "Workflow job not found")
     return WorkflowJobProgress.model_validate(job)
@@ -1370,7 +1374,7 @@ def get_workflow_job(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> WorkflowJobRead:
-    return _job_read(_owned_job(db, job_id, user))
+    return _job_read(_owned_job(db, job_id, user, detail=True))
 
 
 class WorkflowAnswer(BaseModel):

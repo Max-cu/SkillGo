@@ -192,25 +192,38 @@ class SkillVersion(TimestampMixin, Base):
         return str(self.runtime_profile["execution_mode"])
 
     @property
+    def runtime_fields(self) -> dict:
+        """Read a fresh profile once per response, including legacy versions."""
+        profile = self.runtime_profile
+        reason = profile.get("block_reason")
+        return {
+            "execution_mode": str(profile["execution_mode"]),
+            "runtime_status": str(profile["runtime_status"]),
+            "runtime_runnable": bool(profile["runnable"]),
+            "runtime_block_reason": str(reason) if reason else None,
+            "runtime_requirements": dict(profile.get("requirements") or {}),
+            "runtime_reasons": [str(item) for item in profile.get("reasons") or []],
+        }
+
+    @property
     def runtime_status(self) -> str:
-        return str(self.runtime_profile["runtime_status"])
+        return self.runtime_fields["runtime_status"]
 
     @property
     def runtime_runnable(self) -> bool:
-        return bool(self.runtime_profile["runnable"])
+        return self.runtime_fields["runtime_runnable"]
 
     @property
     def runtime_block_reason(self) -> str | None:
-        value = self.runtime_profile.get("block_reason")
-        return str(value) if value else None
+        return self.runtime_fields["runtime_block_reason"]
 
     @property
     def runtime_requirements(self) -> dict:
-        return dict(self.runtime_profile.get("requirements") or {})
+        return self.runtime_fields["runtime_requirements"]
 
     @property
     def runtime_reasons(self) -> list[str]:
-        return [str(item) for item in self.runtime_profile.get("reasons") or []]
+        return self.runtime_fields["runtime_reasons"]
 
 
 class Favorite(TimestampMixin, Base):

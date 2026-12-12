@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
-from .models import InvocationType, JobStatus, JobStepStatus, Role, RunStatus, SkillType, VersionStatus, Visibility
+from .models import InvocationType, JobStatus, JobStepStatus, Role, RunStatus, SkillType, SkillVersion, VersionStatus, Visibility
 
 
 class UserCreate(BaseModel):
@@ -97,6 +97,14 @@ class SkillRead(BaseModel):
 
 class VersionRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_runtime_once(cls, value: object) -> object:
+        if not isinstance(value, SkillVersion):
+            return value
+        fields = value.runtime_fields
+        return {key: fields[key] if key in fields else getattr(value, key) for key in cls.model_fields}
 
     id: str
     skill_id: str
