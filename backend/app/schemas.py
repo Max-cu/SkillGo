@@ -193,6 +193,41 @@ class WorkflowJobSkillRead(BaseModel):
     position: int
 
 
+class WorkflowJobSummary(BaseModel):
+    id: str
+    skill_id: str
+    skill_version_id: str
+    skill_name: str
+    version: str
+    status: JobStatus
+    instruction: str
+    created_at: datetime
+    artifact_count: int
+    skill_count: int
+
+
+class WorkflowJobPage(BaseModel):
+    items: list[WorkflowJobSummary]
+    counts: dict[str, int]
+
+
+class WorkflowJobProgress(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    status: JobStatus
+    error_code: str | None
+    error_message: str | None
+    pending_question: dict | None
+    execution_plan: dict | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    updated_at: datetime
+    steps: list[JobStepRead]
+    artifacts: list[ArtifactRead]
+    events: list[JobEventRead]
+
+
 class WorkflowJobRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

@@ -1,3 +1,6 @@
+import { AgentInsights } from "./AgentInsights";
+import { applyProgress, useJobProgress, liveStatuses as activeStatuses } from "./useJobProgress";
+import { TaskList } from "./TaskList";
 import { WorkflowQuestion } from "./WorkflowQuestion";
 import {
   AlertTriangle,
@@ -123,11 +126,6 @@ function workflowJobSkills(job: WorkflowJob) {
   return job.selected_skills?.length
     ? job.selected_skills
     : [{ skill_id: job.skill_id, skill_version_id: job.skill_version_id, skill_name: job.skill_name, version: job.version, position: 1 }];
-}
-
-function workflowJobSkillLabel(job: WorkflowJob) {
-  const skills = workflowJobSkills(job);
-  return skills.length > 1 ? `${skills.length} 个 Skill 协作` : skills[0].skill_name;
 }
 
 function endpointInvokePath(endpoint: Pick<Endpoint, "slug" | "invocation_mode">) {
@@ -712,15 +710,11 @@ export function ManageSkillPage() {
 }
 
 export function WorkflowJobsPage() {
-  const { data: jobs, loading } = useLoad<WorkflowJob[]>("/jobs?limit=100", []);
   const { data: serviceCalls, loading: serviceCallsLoading } = useLoad<SkillRun[]>("/runs?limit=50", []);
   return <>
     <Breadcrumbs items={[{ label: "工作台", to: "/app" }, { label: "任务" }]} />
-    <PageTitle eyebrow="TASK CENTER" title="任务" description="集中查看 Skill 任务、API 调用、执行状态和真实产物；底层运行细节仅在需要时展开。" action={<Link className="button primary" to="/app"><Plus size={16} />开始新任务</Link>} />
-    <details className="task-center-section collapsible-section">
-      <summary><div><h2>Skill 任务</h2><p>从对话发起的沙箱任务</p></div><span>{jobs.length}</span><ChevronDown /></summary>
-      <div className="task-center-body">{loading ? <div className="detail-loading" /> : jobs.length ? <div className="workflow-job-list">{jobs.map((job) => <Link key={job.id} to={`/app/skills/${job.skill_id}/workflow?version=${job.skill_version_id}&job=${job.id}`}><span className={`workflow-job-icon ${job.status}`}><Workflow /></span><div><strong>{workflowJobSkillLabel(job)}</strong><p>{job.instruction.slice(0, 48) || job.input_files[0]?.filename || "Skill 任务"} · {workflowJobSkills(job).map((item) => `v${item.version}`).join(" + ")}</p></div><span className={`workflow-status ${job.status}`}>{workflowStatusLabels[job.status]}</span><time>{new Date(job.created_at).toLocaleString("zh-CN")}</time><ChevronRight /></Link>)}</div> : <EmptyState title="还没有 Skill 任务" description="在工作台对话中插入 Skill，发送后任务会出现在这里。" action={<Link className="button primary" to="/app">开始任务</Link>} />}</div>
-    </details>
+    <PageTitle eyebrow="TASK CENTER" title="任务" description="查看运行进度、处理待办事项，或找回已生成的文件。" action={<Link className="button primary" to="/app"><Plus size={16} />开始新任务</Link>} />
+    <TaskList labels={workflowStatusLabels} />
     <details className="task-center-section collapsible-section service-calls">
       <summary><div><h2>服务调用</h2><p>网页运行与 API Endpoint 调用</p></div><span>{serviceCalls.length}</span><ChevronDown /></summary>
       <div className="task-center-body">{serviceCallsLoading ? <div className="detail-loading compact" /> : serviceCalls.length ? <div className="runs-list">{serviceCalls.map((run) => <article className="panel run-row" key={run.id}><div className="run-row-main"><span className="skill-icon small"><Zap /></span><div><strong>{run.skill_name} <small>v{run.version}</small></strong><span>{run.invocation_type === "api" ? `API 调用${run.endpoint_slug ? ` · ${run.endpoint_slug}` : ""}` : "网页快捷运行"}</span></div></div><RunBadge status={run.status} /><div className="run-row-meta"><span>{new Date(run.created_at).toLocaleString("zh-CN")}</span><b>{run.latency_ms === null ? "—" : `${run.latency_ms}ms`}</b></div>{run.error_message && <p className="review-note">{run.error_code}：{run.error_message}</p>}</article>)}</div> : <EmptyState title="还没有服务调用" description="网页快捷运行或 API 调用后，记录会出现在这里。" />}</div>
@@ -859,7 +853,7 @@ export function LegacyWorkflowPage() {
 export function WorkflowPage() {
   const { skillId } = useParams();
   const { data: skill, loading } = useLoad<Skill | null>(`/skills/${skillId}`, null);
-  const { data: jobs, setData: setJobs } = useLoad<WorkflowJob[]>(`/jobs?skill_id=${encodeURIComponent(skillId || "")}`, []);
+  const { data: jobs, setData: setJobs, loading: jobsLoading } = useLoad<WorkflowJob[]>(`/jobs?skill_id=${encodeURIComponent(skillId || "")}`, []);
   const { data: availableModels } = useLoad<AvailableModels>("/models/available", { configured: false, models: [], default_model: null, vision_configured: false, default_vision_model: null, ocr_configured: false, default_ocr_model: null });
   const query = new URLSearchParams(window.location.search);
   const requestedVersion = query.get("version");
@@ -890,33 +884,41 @@ export function WorkflowPage() {
     if (initial) setSelectedVersionId(initial.id);
   }, [requestedVersion, selectedVersionId, skill]);
 
+  const initialJob = useRef(requestedJob);
   useEffect(() => {
-    if (creatingNewTask || selectedJobId || !jobs.length) return;
-    const initial = jobs.find((item) => item.id === requestedJob) || jobs[0];
-    setSelectedJobId(initial.id);
-  }, [creatingNewTask, jobs, requestedJob, selectedJobId]);
+    if (creatingNewTask || selectedJobId || jobsLoading || !selectedVersionId) return;
+    const id = initialJob.current;
+    const initial = jobs.find(item => id ? item.id === id : item.skill_version_id === selectedVersionId);
+    if (initial) {
+      initialJob.current = null;
+      setSelectedVersionId(initial.skill_version_id);
+      setSelectedJobId(initial.id);
+      return;
+    }
+    if (!id) return;
+    const controller = new AbortController();
+    api<WorkflowJob>("/jobs/" + encodeURIComponent(id), { signal: controller.signal }).then(job => {
+      if (controller.signal.aborted) return;
+      if (job.skill_id !== skillId) throw new Error("任务与当前 Skill 不匹配");
+      initialJob.current = null;
+      setJobs(current => [job, ...current.filter(item => item.id !== id)]);
+      setSelectedVersionId(job.skill_version_id);
+      setSelectedJobId(job.id);
+    }).catch(reason => {
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "任务加载失败");
+    });
+    return () => controller.abort();
+  }, [creatingNewTask, jobs, jobsLoading, selectedJobId, selectedVersionId, setJobs, skillId]);
 
   useEffect(() => {
     if (!selectedModelName && availableModels.default_model) setSelectedModelName(availableModels.default_model);
   }, [availableModels.default_model, selectedModelName]);
 
   const selectedJob = jobs.find((item) => item.id === selectedJobId) || null;
-  const jobActive = Boolean(selectedJob && !["succeeded", "failed", "cancelled", "blocked", "waiting_user"].includes(selectedJob.status));
-  useEffect(() => {
-    if (!selectedJob || !jobActive) return;
-    let cancelled = false;
-    async function refresh() {
-      try {
-        const updated = await api<WorkflowJob>(`/jobs/${selectedJob!.id}`);
-        if (!cancelled) setJobs((current) => current.map((item) => item.id === updated.id ? updated : item));
-      } catch (reason) {
-        if (!cancelled) setError(reason instanceof Error ? reason.message : "任务状态刷新失败");
-      }
-    }
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 1100);
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, [jobActive, selectedJob?.id, setJobs]);
+  const jobActive = !!selectedJob && activeStatuses.has(selectedJob.status);
+  const offline = useJobProgress(selectedJob ? [selectedJob] : [], update => {
+    setJobs(current => current.map(item => item.id === update.id ? applyProgress(item, update) : item));
+  });
 
   useEffect(() => {
     messagesPanelRef.current?.scrollTo({ top: 0, behavior: "smooth" });
@@ -934,6 +936,7 @@ export function WorkflowPage() {
   const versionJobs = jobs.filter((item) => item.skill_version_id === selectedVersion.id);
 
   function changeVersion(versionId: string) {
+    initialJob.current = null;
     setSelectedVersionId(versionId);
     setCreatingNewTask(false);
     setSelectedJobId(jobs.find((item) => item.skill_version_id === versionId)?.id || "");
@@ -942,6 +945,7 @@ export function WorkflowPage() {
 
   function startNewTask() {
     if (busy || jobActive) return;
+    initialJob.current = null;
     setCreatingNewTask(true);
     setSelectedJobId("");
     setMessageText("");
@@ -1071,6 +1075,8 @@ export function WorkflowPage() {
                 {jobActive && <div className="workflow-agent-thinking"><i /><i /><i /><span>只展示关键进度，完整工具日志可在下方展开</span></div>}
                 <WorkflowQuestion job={selectedJob} onAnswered={(updated) => setJobs((current) => current.map((item) => item.id === updated.id ? updated : item))} />
                 {selectedJob.error_message && <div className="workflow-agent-error"><AlertTriangle /><div><strong>任务未完成 · {selectedJob.error_code || "TASK_FAILED"}</strong><p>已保留完整诊断信息，请展开“技术详情”查看。</p></div></div>}
+                {offline && <p role="status">进度连接中断，正在重试…</p>}
+                <AgentInsights key={selectedJob.id} events={selectedJob.events} />
                 <details className="workflow-run-details">
                   <summary>技术详情 · {latestTurn || 0} 轮 / {toolOperationCount} 次工具调用{recoveryCount > 0 ? ` / ${recoveryCount} 次自动修正` : ""}</summary>
                   <div className="workflow-run-detail-body">

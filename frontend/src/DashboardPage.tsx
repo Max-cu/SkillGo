@@ -1,3 +1,5 @@
+import { AgentInsights } from "./AgentInsights";
+import { applyProgress, useJobProgress, liveStatuses as activeStatuses } from "./useJobProgress";
 import { ExecutionPlanCard, RunDisclosure } from "./ExecutionPlanCard";
 import { WorkflowQuestion } from "./WorkflowQuestion";
 import { AlertTriangle, ArrowDown, ArrowRight, Check, ChevronDown, ChevronRight, Download, FileCheck2, FileText, FolderClock, MessageSquareText, Minus, Paperclip, PencilLine, Plus, RotateCw, Trash2, Workflow, X, Zap } from "lucide-react";
@@ -26,7 +28,7 @@ function useLoad<T>(path: string, initial: T) {
   return data;
 }
 
-const activeStatuses = new Set<WorkflowJobStatus>(["created", "preparing", "queued", "running", "producing_artifacts", "verifying"]);
+
 const MAX_REQUEST_ATTACHMENTS = 30;
 
 const workflowStatusLabels: Record<WorkflowJobStatus, string> = {
@@ -146,18 +148,18 @@ function TraceEvent({ event, forceComplete = false }: { event: WorkflowJobEvent;
   const diagnostic = typeof event.data?.diagnostic === "string" ? event.data.diagnostic : "";
   const path = typeof event.data?.path === "string" ? event.data.path : "";
   const bytes = typeof event.data?.bytes === "number" ? event.data.bytes : 0;
-  const summary = typeof event.data?.summary === "string" ? event.data.summary : "";
+  const planned = Number(event.data?.planned_operations) || 0;
   const isReasoning = event.event_type === "reasoning";
   const turn = Number(event.data?.turn) || 0;
   const running = !forceComplete && (event.status === "running" || event.status === "queued");
   const failed = event.status === "failed";
-  const stopped = forceComplete && ["running", "queued", "waiting_user"].includes(event.status);
+  const stopped = event.status === "skipped" || (forceComplete && ["running", "queued", "waiting_user"].includes(event.status));
   const shortPath = path.split("/").filter(Boolean).slice(-2).join("/");
 
   if (isReasoning && !failed) {
     return <div className="agent-trace-event thinking" title={turn > 0 ? `第 ${turn} 轮` : undefined}>
       <span className="agent-trace-node agent-trace-node-dot" aria-hidden="true" />
-      <span className="agent-trace-copy"><span className="agent-trace-thinking-text">{summary || event.detail || "正在分析"}</span></span>
+      <span className="agent-trace-copy"><span className="agent-trace-thinking-text">{running ? "正在分析" : planned ? "已规划 " + planned + " 次调用" : event.title}</span></span>
       {duration && <time>{duration}</time>}
     </div>;
   }
@@ -182,10 +184,10 @@ function WorkflowReply({ job, onDownload, onRetry, onEdit, onAnswered }: { onAns
   const finalEvent = [...job.events].reverse().find((item) => item.event_type === "result");
   const toolEvents = job.events.filter((item) => item.event_type === "tool");
   const failedTools = toolEvents.filter((item) => item.status === "failed");
-  const latestTurn = Math.max(0, ...job.events.map((item) => typeof item.data?.turn === "number" ? item.data.turn : 0));
+  const latestTurn = job.events.reduce((turn, item) => Math.max(turn, Number(item.data?.turn) || 0), 0);
   const totalDuration = elapsedBetween(job.started_at || job.created_at, job.finished_at, now);
   const visibleEvents = job.events.filter((item) => !["artifact", "result", "error"].includes(item.event_type));
-  const actionEvents = visibleEvents.filter((item) => item.event_type !== "reasoning" || item.status === "failed" || typeof item.data?.summary === "string" || item.status === "running");
+  const actionEvents = visibleEvents.filter((item) => item.event_type !== "reasoning" || item.status === "failed" || Number(item.data?.planned_operations) > 0 || item.status === "running");
   const latestEvent = [...job.events].reverse().find((item) => !["result", "artifact"].includes(item.event_type));
   const stageRows = job.steps.filter((step) => step.started_at).map((step) => ({
     ...step,
@@ -204,6 +206,7 @@ function WorkflowReply({ job, onDownload, onRetry, onEdit, onAnswered }: { onAns
 
     <WorkflowQuestion job={job} onAnswered={onAnswered} />
     {job.execution_plan && <ExecutionPlanCard key={job.id} plan={job.execution_plan} status={job.status} />}
+    <AgentInsights events={job.events} />
     <RunDisclosure className="agent-run-trace agent-trace-process agent-trace-flow" defaultOpen={needsAttention}
       heading={<><strong>执行过程</strong><small>{actionEvents.length} 项操作</small></>}>
       {actionEvents.map(event => <TraceEvent event={event} forceComplete={!running} key={event.id} />)}
@@ -321,12 +324,17 @@ export function DashboardPage() {
   const selectedSkillIds = messageParts
     .filter((part): part is Extract<WorkflowMessagePart, { type: "skill_ref" }> => part.type === "skill_ref")
     .map((part) => part.skill_id);
-  const runningJobIds = (activeConversation?.messages || [])
-    .map((message) => message.job)
-    .filter((job): job is WorkflowJob => Boolean(job) && activeStatuses.has(job!.status))
-    .map((job) => job.id);
-  const pollingKey = runningJobIds.join(",");
-  const conversationBusy = runningJobIds.length > 0;
+  const runningJobs = (activeConversation?.messages || [])
+    .map(message => message.job)
+    .filter((job): job is WorkflowJob => !!job && activeStatuses.has(job.status));
+  const conversationBusy = runningJobs.length > 0;
+  const offline = useJobProgress(runningJobs, update => {
+    setActiveConversation(current => current ? {
+      ...current,
+      messages: current.messages.map(item => item.job?.id === update.id
+        ? { ...item, job: applyProgress(item.job, update) } : item),
+    } : current);
+  });
   const historyFiles = useMemo(() => {
     const bySha = new Map<string, AgentMessageFile>();
     (activeConversation?.messages || []).forEach((message) => message.files.forEach((file) => {
@@ -375,24 +383,6 @@ export function DashboardPage() {
       document.removeEventListener("keydown", closeOnEscape);
     };
   }, [conversationMenuOpen]);
-
-  useEffect(() => {
-    if (!activeConversation || !pollingKey) return;
-    let disposed = false;
-    const refresh = async () => {
-      try {
-        const detail = await api<AgentWorkspaceConversationDetail>(`/agent/conversations/${activeConversation.id}`);
-        if (!disposed) syncConversation(detail);
-      } catch {
-        // Keep the last visible state and retry while the job remains active.
-      }
-    };
-    const timer = window.setInterval(() => void refresh(), 1600);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
-  }, [activeConversation?.id, pollingKey]);
 
   function scrollMessagesToLatest(behavior: ScrollBehavior = "auto") {
     const scroller = messagesScrollerRef.current;
@@ -853,7 +843,7 @@ export function DashboardPage() {
         {composer}
       </> : <div className="agent-workspace-dialogue">
         <header>
-          <div><div><strong>{activeConversation.title}</strong><small>普通消息直接回复 · Skill 任务在当前对话中运行</small></div></div>
+          <div><div><strong>{activeConversation.title}</strong><small>{offline ? "进度连接中断，正在重试…" : "普通消息直接回复 · Skill 任务在当前对话中运行"}</small></div></div>
           <div className="agent-conversation-actions">
             {conversationHistory}
             <button type="button" disabled={launching || Boolean(loadingConversationId)} onClick={startNewConversation}><Plus />新对话</button>

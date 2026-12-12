@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..attachment_analysis import (
@@ -444,12 +444,16 @@ def list_agent_conversations(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> list[AgentConversationRead]:
-    conversations = db.scalars(
-        select(AgentConversation)
+    # Counting never needs the messages, attachment metadata or model output.
+    count = select(func.count(AgentMessage.id)).where(
+        AgentMessage.conversation_id == AgentConversation.id).scalar_subquery()
+    conversations = db.execute(
+        select(AgentConversation.id, AgentConversation.title, AgentConversation.created_at,
+               AgentConversation.updated_at, count.label("message_count"))
         .where(AgentConversation.user_id == user.id)
         .order_by(AgentConversation.updated_at.desc())
-    ).all()
-    return [_conversation_read(item) for item in conversations]
+    ).mappings()
+    return [AgentConversationRead.model_validate(item) for item in conversations]
 
 
 @router.get(

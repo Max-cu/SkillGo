@@ -4,14 +4,14 @@ import hashlib
 import json
 import re
 from io import BytesIO
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from ..attachment_analysis import (
     AttachmentAnalysis,
@@ -31,7 +31,7 @@ from ..models import AgentConversation, AgentMessage, AgentMessageFile, Artifact
 from ..models import WorkflowJobMemory, RunStatus, JobEvent
 from pydantic import BaseModel, Field
 from ..runtime_profile import version_runtime_profile
-from ..schemas import ArtifactRead, Message, WorkflowJobRead
+from ..schemas import ArtifactRead, Message, WorkflowJobRead, WorkflowJobPage, WorkflowJobProgress
 from ..security import verify_endpoint_key
 from ..services import add_audit, resolve_endpoint_version
 from ..storage import storage
@@ -464,7 +464,7 @@ def _prepare_file_job(
 ) -> tuple[WorkflowJob, str | None, dict]:
     selected_versions = versions or [version]
     from ..environment_preparation import prepare_job_environment
-    prepared_environment = prepare_job_environment(db, selected_versions)
+    prepared_environment = prepare_job_environment(db, selected_versions, read_package=storage.read)
     profile = _job_runtime_profile(selected_versions)
     network_versions = [item for item in selected_versions if item.network_enabled]
     job = WorkflowJob(
@@ -1300,6 +1300,68 @@ def list_workflow_jobs(
         statement = statement.where(WorkflowJob.skill_id == skill_id)
     jobs = db.scalars(statement.order_by(WorkflowJob.created_at.desc()).limit(min(max(limit, 1), 100))).all()
     return [_job_read(item) for item in jobs]
+
+
+@router.get("/jobs/overview", response_model=WorkflowJobPage)
+def workflow_overview(
+    group: Literal["all", "active", "attention", "succeeded", "cancelled"] = "all",
+    q: str = Query("", max_length=120),
+    offset: int = Query(0, ge=0, le=2_147_483_647),
+    limit: int = Query(20, ge=1, le=50),
+    user: User = Depends(current_user), db: Session = Depends(get_db),
+) -> WorkflowJobPage:
+    """List only summary columns. Never materialize event logs, prompts or file bodies here."""
+    filters = [WorkflowJob.user_id == user.id]
+    needle = q.strip()
+    if needle:
+        filters.append(or_(
+            WorkflowJob.instruction.icontains(needle, autoescape=True),
+            WorkflowJob.id.icontains(needle, autoescape=True),
+            WorkflowJob.skill.has(Skill.name.icontains(needle, autoescape=True)),
+            WorkflowJob.skill_bindings.any(WorkflowJobSkill.skill.has(Skill.name.icontains(needle, autoescape=True))),
+            WorkflowJob.artifacts.any(Artifact.filename.icontains(needle, autoescape=True)),
+            WorkflowJob.input_files.any(JobInputFile.filename.icontains(needle, autoescape=True)),
+        ))
+    buckets = {
+        "attention": [JobStatus.FAILED, JobStatus.BLOCKED, JobStatus.WAITING_USER],
+        "succeeded": [JobStatus.SUCCEEDED], "cancelled": [JobStatus.CANCELLED],
+        "active": [JobStatus.CREATED, JobStatus.PREPARING, JobStatus.QUEUED, JobStatus.RUNNING,
+                   JobStatus.PRODUCING_ARTIFACTS, JobStatus.VERIFYING],
+    }
+    totals = dict(db.execute(select(WorkflowJob.status, func.count(WorkflowJob.id))
+                             .where(*filters).group_by(WorkflowJob.status)).all())
+    counts = {name: sum(totals.get(s, 0) for s in statuses) for name, statuses in buckets.items()}
+    counts["all"] = sum(totals.values())
+    if group != "all":
+        filters.append(WorkflowJob.status.in_(buckets[group]))
+    artifacts = select(func.count(Artifact.id)).where(
+        Artifact.job_id == WorkflowJob.id, Artifact.user_id == user.id, Artifact.purged_at.is_(None))
+    skills = select(func.count(WorkflowJobSkill.skill_id)).where(WorkflowJobSkill.job_id == WorkflowJob.id)
+    rows = db.execute(select(
+        WorkflowJob.id, WorkflowJob.skill_id, WorkflowJob.skill_version_id,
+        Skill.name.label("skill_name"), SkillVersion.version, WorkflowJob.status, WorkflowJob.created_at,
+        func.substr(WorkflowJob.instruction, 1, 180).label("instruction"),
+        artifacts.scalar_subquery().label("artifact_count"), skills.scalar_subquery().label("skill_count"),
+    ).join(WorkflowJob.skill).join(WorkflowJob.skill_version).where(*filters)
+        .order_by(WorkflowJob.created_at.desc(), WorkflowJob.id.desc()).offset(offset).limit(limit)).mappings()
+    return WorkflowJobPage(items=list(rows), counts=counts)
+
+
+@router.get("/jobs/{job_id}/progress", response_model=WorkflowJobProgress)
+def workflow_progress(
+    job_id: str, after: int = Query(0, ge=0, le=2_147_483_647),
+    watch: list[int] | None = Query(None, max_length=32),
+    user: User = Depends(current_user), db: Session = Depends(get_db),
+) -> WorkflowJobProgress:
+    """Refresh new events and earlier pending events whose final status can change in place."""
+    if any(seq < 1 or seq > after for seq in watch or []):
+        raise HTTPException(422, "watch must refer to a previously received event")
+    changed = or_(JobEvent.sequence > after, JobEvent.sequence.in_(watch or []))
+    job = db.scalar(select(WorkflowJob).where(WorkflowJob.id == job_id, WorkflowJob.user_id == user.id)
+                    .options(selectinload(WorkflowJob.events.and_(changed))))
+    if job is None:
+        raise HTTPException(404, "Workflow job not found")
+    return WorkflowJobProgress.model_validate(job)
 
 
 @router.get("/jobs/{job_id}", response_model=WorkflowJobRead)
