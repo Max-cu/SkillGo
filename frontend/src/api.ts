@@ -1,3 +1,5 @@
+import { ndjsonReader } from "./ndjson";
+
 const API_BASE = import.meta.env.VITE_API_BASE || "/api/v1";
 const TOKEN_KEY = "skillgo_access_token";
 
@@ -76,24 +78,26 @@ function responseError(xhr: XMLHttpRequest, fallback = "请求失败"): ApiError
   return new ApiError(message, xhr.status || 0);
 }
 
-function openUploadRequest(path: string, accept: string): XMLHttpRequest {
+type UploadProgress = (loaded: number, total: number) => void;
+
+function openUploadRequest(path: string, accept: string, onProgress: UploadProgress): XMLHttpRequest {
   const xhr = new XMLHttpRequest();
   xhr.open("POST", `${API_BASE}${path}`);
   xhr.setRequestHeader("Accept", accept);
   const token = getToken();
   if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+  xhr.upload.onprogress = (event) => onProgress(event.loaded, event.lengthComputable ? event.total : 0);
+  xhr.upload.onload = () => onProgress(1, 1);
   return xhr;
 }
 
 export function apiUpload<T>(
   path: string,
   body: FormData,
-  onProgress: (loaded: number, total: number) => void,
+  onProgress: UploadProgress,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
-    const xhr = openUploadRequest(path, "application/json");
-    xhr.upload.onprogress = (event) => onProgress(event.loaded, event.lengthComputable ? event.total : 0);
-    xhr.upload.onload = () => onProgress(1, 1);
+    const xhr = openUploadRequest(path, "application/json", onProgress);
     xhr.onerror = () => reject(new ApiError("网络连接失败，附件未能上传", 0));
     xhr.onload = () => {
       if (xhr.status < 200 || xhr.status >= 300) {
@@ -113,30 +117,20 @@ export function apiUpload<T>(
 export function apiNdjsonUpload<T>(
   path: string,
   body: FormData,
-  onProgress: (loaded: number, total: number) => void,
+  onProgress: UploadProgress,
   onEvent: (event: T) => void,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const xhr = openUploadRequest(path, "application/x-ndjson");
+    const xhr = openUploadRequest(path, "application/x-ndjson", onProgress);
+    const read = ndjsonReader(onEvent);
     let consumed = 0;
-    let buffer = "";
     let settled = false;
     const consume = (final: boolean) => {
       if (xhr.status < 200 || xhr.status >= 300) return;
-      buffer += xhr.responseText.slice(consumed);
-      consumed = xhr.responseText.length;
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      if (final && buffer.trim()) {
-        lines.push(buffer);
-        buffer = "";
-      }
-      for (const line of lines) {
-        if (line.trim()) onEvent(JSON.parse(line) as T);
-      }
+      const text = xhr.responseText;
+      read(text.slice(consumed), final);
+      consumed = text.length;
     };
-    xhr.upload.onprogress = (event) => onProgress(event.loaded, event.lengthComputable ? event.total : 0);
-    xhr.upload.onload = () => onProgress(1, 1);
     xhr.onprogress = () => {
       try {
         consume(false);
@@ -172,14 +166,19 @@ export function apiNdjsonUpload<T>(
   });
 }
 
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request(
+  path: string,
+  init: RequestInit,
+  options: { accept?: string; failure?: string } = {},
+): Promise<Response> {
   const token = getToken();
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
+  if (options.accept) headers.set("Accept", options.accept);
   const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
   if (!response.ok) {
-    let message = `请求失败 (${response.status})`;
+    let message = `${options.failure ?? "请求失败"} (${response.status})`;
     try {
       message = errorMessage(await response.json(), message);
     } catch {
@@ -187,24 +186,17 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     throw new ApiError(message, response.status);
   }
+  return response;
+}
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await request(path, init);
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
 export async function apiBlob(path: string): Promise<Blob> {
-  const token = getToken();
-  const headers = new Headers();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const response = await fetch(`${API_BASE}${path}`, { headers });
-  if (!response.ok) {
-    let message = `下载失败 (${response.status})`;
-    try {
-      message = errorMessage(await response.json(), message);
-    } catch {
-      // Keep the safe generic message.
-    }
-    throw new ApiError(message, response.status);
-  }
+  const response = await request(path, {}, { failure: "下载失败" });
   return response.blob();
 }
 
@@ -213,35 +205,15 @@ export async function apiNdjson<T>(
   init: RequestInit,
   onEvent: (event: T) => void,
 ): Promise<void> {
-  const token = getToken();
-  const headers = new Headers(init.headers);
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
-  headers.set("Accept", "application/x-ndjson");
-  const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
-  if (!response.ok) {
-    let message = `请求失败 (${response.status})`;
-    try {
-      message = errorMessage(await response.json(), message);
-    } catch {
-      // Keep the safe generic message.
-    }
-    throw new ApiError(message, response.status);
-  }
+  const response = await request(path, init, { accept: "application/x-ndjson" });
   if (!response.body) throw new ApiError("服务器没有返回可读取的响应流", 502);
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
+  const read = ndjsonReader(onEvent);
   while (true) {
     const { done, value } = await reader.read();
-    buffer += decoder.decode(value, { stream: !done });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      if (line.trim()) onEvent(JSON.parse(line) as T);
-    }
+    read(decoder.decode(value, { stream: !done }), done);
     if (done) break;
   }
-  if (buffer.trim()) onEvent(JSON.parse(buffer) as T);
 }
