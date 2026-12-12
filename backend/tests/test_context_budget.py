@@ -5,12 +5,32 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.agent_context import estimate_tokens, project_context
+from app.agent_context import ExchangeIndex, estimate_tokens, project_context
 
 
 def project(messages, checkpoint, budget, **kwargs):
     return project_context(messages, checkpoint=json.dumps(checkpoint),
         skill_contexts=[], loaded=set(), completed=set(), max_tokens=budget, **kwargs)
+
+
+def test_incremental_exchange_index_matches_rebuilt_history_after_resume():
+    index = ExchangeIndex()
+    messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": "task"}]
+    for i in range(32):
+        if i == 10:
+            messages = copy.deepcopy(messages)
+        if i == 20:
+            del messages[4:]
+        if i % 3 == 0:
+            messages.append({"role": "user", "content": "resume"})
+        messages.extend(exchange(i, size=500))
+        actual, expected = {}, {}
+        result = project(messages, {}, 2400, exchange_index=index, diagnostics=actual)
+        assert result == project(messages, {}, 2400, diagnostics=expected)
+        assert actual == expected
+        assert actual["retained_exchange_count"] + actual["dropped_exchange_count"] == (
+            1 + sum(m["role"] == "assistant" for m in messages[3:])
+        )
 
 
 def exchange(index, size=1000):

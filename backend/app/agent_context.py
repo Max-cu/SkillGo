@@ -69,12 +69,33 @@ def _deduplicate_reference_shelf(shelf, retained_messages):
     return view, removed, removed_chars
 
 
+class ExchangeIndex:
+    """Offsets into one append-only transcript. Rebuild on resume or replacement."""
+
+    def __init__(self) -> None:
+        self._source: list[dict] | None = None
+        self._length = 0
+        self._starts: list[int] = []
+
+    def update(self, messages: list[dict]) -> list[int]:
+        if messages is not self._source or len(messages) < self._length:
+            self._source = messages
+            self._length = 0
+            self._starts = []
+        for i in range(max(2, self._length), len(messages)):
+            if i == 2 or messages[i].get("role") == "assistant":
+                self._starts.append(i)
+        self._length = len(messages)
+        return self._starts
+
+
 def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
                     skill_contexts: list[dict[str, Any]], loaded: set[int],
                     completed: set[int], max_tokens: int,
                     tool_tokens: int = 0, initial_exchange_reserve: int = 1024,
                     deduplicate_references: bool = True,
                     result_memory: list[dict] | None = None,
+                    exchange_index: ExchangeIndex | None = None,
                     diagnostics: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     pinned = messages[:2]
     # Single-Skill instructions already live in the pinned system message.
@@ -98,12 +119,9 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
 
     memory = memory_message([], [])
     # Drop complete exchanges, never edit native assistant reasoning/tool fields.
-    groups: list[list[dict[str, Any]]] = []
-    for message in messages[2:]:
-        if message.get("role") == "assistant" or not groups:
-            groups.append([])
-        groups[-1].append(message)
-    latest = groups[-1] if groups else []
+    starts = (exchange_index or ExchangeIndex()).update(messages)
+    latest_start = starts[-1] if starts else len(messages)
+    latest = messages[latest_start:]
     reserve = initial_exchange_reserve if not latest else 0
     # With json.dumps' default ", " separator, joining non-empty JSON arrays
     # adds exactly their byte lengths (the two brackets become ", "). Keep
@@ -185,40 +203,37 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         recent = candidate
         memory = trial
 
-    selected = [latest] if latest else []
-    history_bytes = fixed_bytes
-    memory_bytes = _json_size([memory])
-    for group in reversed(groups[:-1]):
-        candidate_bytes = history_bytes + _json_size(group)
-        if (candidate_bytes + memory_bytes) // 2 + 1 + tool_tokens > max_tokens:
-            break
-        history_bytes = candidate_bytes
-        selected.append(group)
-    selected.reverse()
-    # The mutable state message goes LAST: history is append-only between
-    # turns, so [pinned + history] stays a stable token prefix and providers
-    # with prefix caching skip re-prefilling the whole exchange log each turn.
-    history = [*pinned, *(message for exchange in selected for message in exchange)]
+    def pack_earlier(first: int, used: int, state_message: dict) -> tuple[int, int]:
+        """Keep contiguous complete exchanges. Retry the first miss if state shrinks."""
+        state_bytes = _json_size([state_message])
+        while first > 0:
+            group = messages[starts[first - 1]:starts[first]]
+            candidate = used + _json_size(group)
+            if (candidate + state_bytes) // 2 + 1 + tool_tokens > max_tokens:
+                break
+            used = candidate
+            first -= 1
+        return first, used
+
+    def history_from(first: int) -> list[dict]:
+        # The latest exchange may have a compact view. Never overwrite the original.
+        earlier = messages[starts[first]:latest_start] if starts else []
+        return [*pinned, *earlier, *latest]
+
+    first, history_bytes = pack_earlier(max(0, len(starts) - 1), fixed_bytes, memory)
+    # Keep the mutable state last so providers can reuse the stable prefix.
+    history = history_from(first)
     shelf_view, duplicate_count, duplicate_chars = (
         _deduplicate_reference_shelf(shelf, history) if deduplicate_references and shelf else (shelf, 0, 0)
     )
     memory = memory_message(recent, shelf_view)
-    # If older native history proved another exact duplicate, spend the
-    # reclaimed bytes on the next *contiguous*, complete exchanges.
-    recovered = 0
     if duplicate_count:
-        memory_bytes = _json_size([memory])
-        for group in reversed(groups[:len(groups) - len(selected)]):
-            candidate_bytes = history_bytes + _json_size(group)
-            if (candidate_bytes + memory_bytes) // 2 + 1 + tool_tokens > max_tokens:
-                break
-            history_bytes = candidate_bytes
-            recovered += 1
-        if recovered:
-            selected = groups[len(groups) - len(selected) - recovered:len(groups) - len(selected)] + selected
-            history = [*pinned, *(message for exchange in selected for message in exchange)]
+        previous = first
+        first, history_bytes = pack_earlier(first, history_bytes, memory)
+        if first != previous:
+            history = history_from(first)
     recall = []
-    if result_memory and len(selected) < len(groups):
+    if result_memory and first:
         # A full context should never lose a complete exchange for the index.
         # Prioritize operations no longer listed in recent observations.
         visible = {item.get("operation") for item in recent}
@@ -236,8 +251,8 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         diagnostics.update({
             'state_estimated_tokens': estimate_tokens([memory]),
             'request_estimated_tokens': estimate_tokens(projected) + tool_tokens,
-            'dropped_exchange_count': len(groups) - len(selected),
-            'retained_exchange_count': len(selected),
+            'dropped_exchange_count': first,
+            'retained_exchange_count': len(starts) - first,
             'indexed_result_count': len(recall),
             'retained_observation_count': len(recent),
             'reference_duplicate_copies_removed': duplicate_count,

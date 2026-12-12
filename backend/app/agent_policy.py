@@ -748,15 +748,6 @@ class AgentExecutionState:
         for key in doomed:
             self._stable_path_cache.pop(key, None)
 
-    def _invalidate_stable_prefix(self, prefix: str) -> None:
-        prefix = str(prefix or "").rstrip("/")
-        if not prefix:
-            return
-        doomed = [key for key in self._stable_path_cache
-                  if PurePosixPath(json.loads(key)["path"]).is_relative_to(prefix)]
-        for key in doomed:
-            self._stable_path_cache.pop(key, None)
-
     def note_stable_observation(self, action: dict[str, Any], payload: object) -> None:
         """Remember successful observations across write_file to unrelated paths."""
         if not _payload_succeeded(payload):

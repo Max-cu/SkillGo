@@ -24,7 +24,7 @@ from .durable_checkpoint import (
 from .agent_kernel import AgentSession, ToolCallContext, ToolPipeline
 from .agent_bootstrap import refresh_environment, restored_memory, staged_files, task_environment, task_prefix
 from .agent_policy import AgentExecutionState, PRE_PLAN_INSPECTION_HINT, action_fingerprint, is_reference_path
-from .agent_context import project_context, estimate_tokens
+from .agent_context import ExchangeIndex, estimate_tokens, project_context
 from .result_memory import recall_result
 from .context_observation import safe_observe_context, provider_usage
 from .skill_phase_contracts import stage_contracts, available_reference_paths, expand_reference_actions
@@ -713,6 +713,7 @@ async def _run_agent_loop(
                                       single_skill=len(skill_contexts) == 1,
                                       upgrades=task_environment(job).get("environment_upgrade_supported", True))
     agent_tools = getattr(gateway, "agent_tools", SANDBOX_AGENT_TOOLS)
+    exchange_index = ExchangeIndex()
     schema_cost = estimate_tokens(agent_tools) if getattr(gateway, '_native_tools_available', False) else 0
     durable = bool(settings.durable_checkpoints_enabled or resume) and isinstance(sandbox, DockerSandbox)
     fence = checkpoint_fence or (lambda: None)
@@ -821,7 +822,7 @@ async def _run_agent_loop(
                 completed=execution_state.completed_skill_indexes,
                 max_tokens=input_budget, tool_tokens=tool_tokens,
                 result_memory=execution_state.result_memory,
-                initial_exchange_reserve=2048, diagnostics=budget_diagnostics)
+                exchange_index=exchange_index, initial_exchange_reserve=2048, diagnostics=budget_diagnostics)
         except ValueError as exc:
             reasoning_event.status = 'failed'
             reasoning_event.detail = str(exc)
@@ -841,7 +842,7 @@ async def _run_agent_loop(
             turn_timing['context_observation_ms'] = _event_duration_ms(observation_started)
         reasoning_event.data = {
             **(reasoning_event.data or {}),
-            "input_estimated_tokens": estimate_tokens(model_messages),
+            "input_estimated_tokens": budget_diagnostics["request_estimated_tokens"] - tool_tokens,
             "message_count": len(model_messages),
             "context_budget": budget_diagnostics,
             **({'context_observation': observation, 'turn_timing': turn_timing} if observe_context_enabled else {}),
