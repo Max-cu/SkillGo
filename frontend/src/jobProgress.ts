@@ -1,5 +1,19 @@
 import type { WorkflowJob, WorkflowJobEvent, WorkflowJobStatus } from "./types";
 
+export const workflowStatusLabels: Record<WorkflowJobStatus, string> = {
+  created: "已创建",
+  preparing: "准备中",
+  queued: "排队中",
+  running: "执行中",
+  waiting_user: "等待补充信息",
+  producing_artifacts: "生成产物",
+  verifying: "校验产物",
+  blocked: "等待运行环境",
+  succeeded: "已完成",
+  failed: "执行失败",
+  cancelled: "已取消",
+};
+
 export const liveStatuses = new Set<WorkflowJobStatus>([
   "created", "preparing", "queued", "running", "producing_artifacts", "verifying",
 ]);

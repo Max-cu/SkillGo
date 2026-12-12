@@ -1,49 +1,23 @@
+import { workflowStatusLabels } from "./jobProgress";
+import { useLoad } from "./useLoad";
 import { AgentInsights } from "./AgentInsights";
 import { applyProgress, useJobProgress, liveStatuses as activeStatuses } from "./useJobProgress";
 import { ExecutionPlanCard, RunDisclosure } from "./ExecutionPlanCard";
 import { WorkflowQuestion } from "./WorkflowQuestion";
 import { AlertTriangle, ArrowDown, ArrowRight, Check, ChevronDown, ChevronRight, Download, FileCheck2, FileText, FolderClock, MessageSquareText, Minus, Paperclip, PencilLine, Plus, RotateCw, Trash2, Workflow, X, Zap } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useGSAP } from "@gsap/react";
 import { gsap } from "gsap";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { api, apiBlob, apiNdjson, apiNdjsonUpload, apiUpload } from "./api";
 import { useAuth } from "./auth";
 import { SkillPromptEditor, type SkillPromptEditorHandle } from "./SkillPromptEditor";
 import { Link } from "./router";
-import type { AgentMessageFile, AgentWorkspaceConversation, AgentWorkspaceConversationDetail, AvailableModels, Skill, SkillVersion, WorkflowArtifact, WorkflowJob, WorkflowJobEvent, WorkflowJobStatus, WorkflowMessagePart } from "./types";
+import type { AgentMessageFile, AgentWorkspaceConversation, AgentWorkspaceConversationDetail, AvailableModels, Skill, SkillVersion, WorkflowArtifact, WorkflowJob, WorkflowJobEvent, WorkflowMessagePart } from "./types";
 
 gsap.registerPlugin(useGSAP);
 
-function useLoad<T>(path: string, initial: T) {
-  const [data, setData] = useState<T>(initial);
-  useEffect(() => {
-    const controller = new AbortController();
-    api<T>(path, { signal: controller.signal })
-      .then((value) => { if (!controller.signal.aborted) setData(value); }).catch(() => undefined);
-    return () => controller.abort();
-  }, [path]);
-  return data;
-}
-
-
 const MAX_REQUEST_ATTACHMENTS = 30;
-
-const workflowStatusLabels: Record<WorkflowJobStatus, string> = {
-  created: "已创建",
-  preparing: "准备中",
-  queued: "排队中",
-  running: "执行中",
-  waiting_user: "等待补充信息",
-  producing_artifacts: "生成产物",
-  verifying: "校验产物",
-  blocked: "等待运行环境",
-  succeeded: "已完成",
-  failed: "执行失败",
-  cancelled: "已取消",
-};
 
 function greeting(hour = new Date().getHours()) {
   if (hour < 5) return "夜深了";
@@ -133,14 +107,17 @@ function StructuredPrompt({ parts, fallback }: { parts?: WorkflowMessagePart[]; 
     : <span className="agent-message-skill" key={`${part.skill_id}-${index}`}><Zap />{part.skill_name}</span>)}</>;
 }
 
-function MarkdownContent({ children, className }: { children: string; className: string }) {
-  return <div className={`${className} agent-markdown`}><ReactMarkdown
-    remarkPlugins={[remarkGfm]}
-    components={{
-      a: ({ children: linkChildren, ...props }) => <a {...props} target="_blank" rel="noreferrer noopener">{linkChildren}</a>,
-    }}
-  >{children}</ReactMarkdown></div>;
-}
+const loadMarkdown = () => import("./MarkdownContent");
+const Markdown = lazy(loadMarkdown);
+
+// While one answer streams, leave previously rendered answers untouched.
+const MarkdownContent = memo(function MarkdownContent(props: { children: string; className: string }) {
+  return (
+    <Suspense fallback={<div className={`${props.className} agent-markdown`}>{props.children}</div>}>
+      <Markdown {...props} />
+    </Suspense>
+  );
+});
 
 function TraceEvent({ event, forceComplete = false }: { event: WorkflowJobEvent; forceComplete?: boolean }) {
   const duration = eventDuration(event);
@@ -264,9 +241,9 @@ function AttachmentProgressView({ progress }: { progress: AttachmentProgress }) 
 
 export function DashboardPage() {
   const { user } = useAuth();
-  const ownedSkills = useLoad<Skill[]>("/skills/mine", []);
-  const communitySkills = useLoad<Skill[]>("/community/skills", []);
-  const availableModels = useLoad<AvailableModels>("/models/available", { configured: false, models: [], default_model: null, vision_configured: false, default_vision_model: null, ocr_configured: false, default_ocr_model: null });
+  const { data: ownedSkills } = useLoad<Skill[]>("/skills/mine", []);
+  const { data: communitySkills } = useLoad<Skill[]>("/community/skills", []);
+  const { data: availableModels } = useLoad<AvailableModels>("/models/available", { configured: false, models: [], default_model: null, vision_configured: false, default_vision_model: null, ocr_configured: false, default_ocr_model: null });
   const [conversations, setConversations] = useState<AgentWorkspaceConversation[]>([]);
   const [activeConversation, setActiveConversation] = useState<AgentWorkspaceConversationDetail | null>(null);
   const [messageParts, setMessageParts] = useState<WorkflowMessagePart[]>([]);
@@ -448,6 +425,7 @@ export function DashboardPage() {
 
   async function openConversation(conversationId: string) {
     if (launching || loadingConversationId || conversationActionId || conversationId === activeConversation?.id) return;
+    void loadMarkdown().catch(() => undefined);
     setLoadingConversationId(conversationId);
     setLaunchError("");
     try {
@@ -578,6 +556,7 @@ export function DashboardPage() {
     const focusedElement = document.activeElement;
     if (focusedElement instanceof HTMLElement && formRef.current?.contains(focusedElement)) focusedElement.blur();
     followLatestMessages("auto");
+    void loadMarkdown().catch(() => undefined);
     setLaunching(true);
     setLaunchError("");
     let submittedConversationId = "";
