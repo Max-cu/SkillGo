@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -31,6 +32,7 @@ from ..models import (
     SkillVersion,
     User,
     VersionStatus,
+    utcnow,
 )
 from ..runtime_profile import version_runtime_profile
 from ..schemas import (
@@ -247,7 +249,8 @@ def create_endpoint(
                 "message": str(runtime_profile.get("block_reason") or "Runtime is unavailable"),
             },
         )
-    if db.scalar(select(Endpoint).where(Endpoint.slug == payload.slug)):
+    slug_query = select(Endpoint.id).where(Endpoint.slug == payload.slug, Endpoint.deleted_at.is_(None))
+    if db.scalar(slug_query):
         raise HTTPException(status_code=409, detail="Endpoint slug is already in use")
 
     api_key, prefix, key_hash = generate_endpoint_key()
@@ -262,7 +265,13 @@ def create_endpoint(
         api_key_hash=key_hash,
     )
     db.add(endpoint)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        if db.scalar(slug_query):
+            raise HTTPException(status_code=409, detail="Endpoint slug is already in use") from exc
+        raise
     add_audit(
         db,
         actor=user,
@@ -281,13 +290,23 @@ def list_endpoints(
     skill_id: str | None = None,
     user: User = Depends(current_user), db: Session = Depends(get_db),
 ) -> list[EndpointRead]:
-    statement = select(Endpoint).where(Endpoint.owner_id == user.id)
-    if user.role in (Role.ADMIN, Role.SUPER_ADMIN):
-        statement = select(Endpoint)
+    statement = select(Endpoint).where(Endpoint.deleted_at.is_(None))
+    if user.role not in (Role.ADMIN, Role.SUPER_ADMIN):
+        statement = statement.where(Endpoint.owner_id == user.id)
     if skill_id is not None:
         statement = statement.where(Endpoint.skill_id == skill_id)
     endpoints = db.scalars(statement.order_by(Endpoint.created_at.desc())).all()
     return [endpoint_read(db, item) for item in endpoints]
+
+
+def _managed_endpoint(db: Session, endpoint_id: str, user: User) -> Endpoint:
+    statement = select(Endpoint).where(Endpoint.id == endpoint_id, Endpoint.deleted_at.is_(None))
+    if user.role not in (Role.ADMIN, Role.SUPER_ADMIN):
+        statement = statement.where(Endpoint.owner_id == user.id)
+    endpoint = db.scalar(statement.with_for_update())
+    if endpoint is None:
+        raise HTTPException(status_code=404, detail="Endpoint not found")
+    return endpoint
 
 
 @router.patch("/endpoints/{endpoint_id}", response_model=EndpointRead)
@@ -297,11 +316,7 @@ def update_endpoint(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> EndpointRead:
-    endpoint = db.get(Endpoint, endpoint_id)
-    if endpoint is None or (
-        endpoint.owner_id != user.id and user.role not in (Role.ADMIN, Role.SUPER_ADMIN)
-    ):
-        raise HTTPException(status_code=404, detail="Endpoint not found")
+    endpoint = _managed_endpoint(db, endpoint_id, user)
     if payload.is_active is None and payload.follow_latest is None:
         raise HTTPException(status_code=422, detail="Provide is_active or follow_latest")
     if payload.is_active is not None:
@@ -321,17 +336,29 @@ def update_endpoint(
     return endpoint_read(db, endpoint)
 
 
+@router.delete("/endpoints/{endpoint_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_endpoint(
+    endpoint_id: str,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    endpoint = _managed_endpoint(db, endpoint_id, user)
+    endpoint.is_active = False
+    endpoint.deleted_at = utcnow()
+    _, endpoint.api_key_prefix, endpoint.api_key_hash = generate_endpoint_key()
+    add_audit(db, actor=user, action="endpoint.delete", resource_type="endpoint",
+              resource_id=endpoint.id, details={"slug": endpoint.slug})
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.post("/endpoints/{endpoint_id}/rotate-key", response_model=EndpointCreated)
 def rotate_endpoint_key(
     endpoint_id: str,
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> EndpointCreated:
-    endpoint = db.get(Endpoint, endpoint_id)
-    if endpoint is None or (
-        endpoint.owner_id != user.id and user.role not in (Role.ADMIN, Role.SUPER_ADMIN)
-    ):
-        raise HTTPException(status_code=404, detail="Endpoint not found")
+    endpoint = _managed_endpoint(db, endpoint_id, user)
     api_key, prefix, key_hash = generate_endpoint_key()
     endpoint.api_key_prefix = prefix
     endpoint.api_key_hash = key_hash
@@ -356,7 +383,9 @@ async def invoke_endpoint(
     gateway: OpenAICompatibleGateway = Depends(get_model_gateway),
 ) -> InvokeResponse:
     endpoint = db.scalar(
-        select(Endpoint).where(Endpoint.slug == endpoint_slug, Endpoint.is_active.is_(True))
+        select(Endpoint).where(
+            Endpoint.slug == endpoint_slug, Endpoint.is_active.is_(True), Endpoint.deleted_at.is_(None),
+        )
     )
     if endpoint is None:
         raise HTTPException(status_code=404, detail="Endpoint not found")

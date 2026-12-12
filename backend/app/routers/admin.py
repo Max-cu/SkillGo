@@ -410,7 +410,7 @@ def system_summary(
         )
         or 0,
         runs=db.scalar(select(func.count()).select_from(Run)) or 0,
-        endpoints=db.scalar(select(func.count()).select_from(Endpoint)) or 0,
+        endpoints=db.scalar(select(func.count()).select_from(Endpoint).where(Endpoint.deleted_at.is_(None))) or 0,
     )
 
 
