@@ -689,6 +689,9 @@ export function ManageSkillPage() {
               {version.environment_preparation.message && ` · ${version.environment_preparation.message}`}
               {Boolean(version.environment_preparation.analysis?.declared_capabilities?.length) && <><br />明确声明：{version.environment_preparation.analysis?.declared_capabilities?.join('、')}</>}
               {Boolean(version.environment_preparation.analysis?.inferred_capabilities?.length) && <><br />平台识别：{version.environment_preparation.analysis?.inferred_capabilities?.join('、')}</>}
+              {version.environment_preparation.python_packages?.length
+                ? <><br />已安装 Python 包：{version.environment_preparation.python_packages.map(({ name, version }) => `${name} ${version}`).join('、')}</>
+                : Boolean(version.environment_preparation.analysis?.python_requirements?.length) && <><br />本版本 Python 依赖：{version.environment_preparation.analysis?.python_requirements?.join('、')}</>}
               {Boolean(version.environment_preparation.analysis?.unresolved_imports?.length) && <><br />待确认模块：{version.environment_preparation.analysis?.unresolved_imports?.join('、')}（未自动安装，可能是本地模块或暂未支持的依赖）</>}
               {Boolean(version.environment_preparation.analysis?.unsupported_capabilities?.length) && <><br />暂不支持：{version.environment_preparation.analysis?.unsupported_capabilities?.join('、')}</>}
               {version.environment_preparation.status === "failed" && <button type="button" className="button secondary compact" onClick={() => void retryEnvironment(version)}>重试准备</button>}
@@ -1428,7 +1431,7 @@ function fallbackCopyText(value: string) {
 export function EndpointsPage() {
   const { data: endpoints, setData, loading } = useLoad<Endpoint[]>("/endpoints", []);
   const [secret, setSecret] = useState<EndpointCreated | null>(null);
-  const [followBusy, setFollowBusy] = useState(false);
+  const [endpointBusy, setEndpointBusy] = useState(false);
   const [endpointError, setEndpointError] = useState("");
   const [copyFeedback, setCopyFeedback] = useState<{ key: string; tone: "success" | "error"; message: string } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -1463,30 +1466,45 @@ export function EndpointsPage() {
     copyTimerRef.current = window.setTimeout(() => setCopyFeedback(null), copied ? 2200 : 4200);
   }
 
-  async function toggle(endpoint: Endpoint) {
-    const updated = await api<Endpoint>(`/endpoints/${endpoint.id}`, { method: "PATCH", body: JSON.stringify({ is_active: !endpoint.is_active }) });
-    setData(endpoints.map((item) => item.id === updated.id ? updated : item));
-  }
-  async function toggleFollowLatest(endpoint: Endpoint) {
-    setFollowBusy(true);
+  async function runEndpointAction(action: () => Promise<void>, errorMessage: string) {
+    setEndpointBusy(true);
     setEndpointError("");
     try {
-      const updated = await api<Endpoint>(`/endpoints/${endpoint.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ follow_latest: !endpoint.follow_latest }),
-      });
-      setData((current) => current.map((item) => item.id === updated.id ? updated : item));
+      await action();
     } catch (error) {
-      setEndpointError(error instanceof Error ? error.message : "更新版本跟随设置失败");
+      setEndpointError(error instanceof Error ? error.message : errorMessage);
     } finally {
-      setFollowBusy(false);
+      setEndpointBusy(false);
     }
   }
-  async function rotate(endpoint: Endpoint) {
-    const updated = await api<EndpointCreated>(`/endpoints/${endpoint.id}/rotate-key`, { method: "POST" });
-    setSecret(updated);
-    setData(endpoints.map((item) => item.id === updated.id ? updated : item));
+
+  function updateEndpoint(endpoint: Endpoint, patch: Partial<Pick<Endpoint, "is_active" | "follow_latest">>) {
+    return runEndpointAction(async () => {
+      const updated = await api<Endpoint>(`/endpoints/${endpoint.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      setData((current) => current.map((item) => item.id === updated.id ? updated : item));
+    }, "更新 API 端点失败");
   }
+
+  async function rotate(endpoint: Endpoint) {
+    await runEndpointAction(async () => {
+      const updated = await api<EndpointCreated>(`/endpoints/${endpoint.id}/rotate-key`, { method: "POST" });
+      setSecret(updated);
+      setData((current) => current.map((item) => item.id === updated.id ? updated : item));
+    }, "轮换 API 密钥失败");
+  }
+
+  async function removeEndpoint(endpoint: Endpoint) {
+    if (!window.confirm(`确定删除“${endpoint.name}”吗？删除后原 API 密钥立即失效。已有任务和调用记录仍可在平台查看。`)) return;
+    await runEndpointAction(async () => {
+      await api<void>(`/endpoints/${endpoint.id}`, { method: "DELETE" });
+      setData((current) => current.filter((item) => item.id !== endpoint.id));
+      setSecret((current) => current?.id === endpoint.id ? null : current);
+    }, "删除 API 端点失败");
+  }
+
   return <>
     <Breadcrumbs items={[{ label: "工作台", to: "/app" }, { label: "API Endpoint" }]} />
     <div className="workspace-section-head"><h1>API Endpoint</h1></div>
@@ -1505,13 +1523,15 @@ export function EndpointsPage() {
         <details className="endpoint-guide"><summary><Code2 size={14} />查看 cURL 调用示例</summary><div><pre><code>{curl}</code></pre><button className={`button ghost compact ${curlCopied ? "copied" : ""}`} type="button" onClick={() => void copyText(curlCopyKey, "cURL 示例", curl)}>{curlCopied ? <Check size={14} /> : <Copy size={14} />}{curlCopied ? "已复制" : "复制示例"}</button></div></details>
         <footer>
           <button className="button ghost compact" type="button" role="switch" aria-checked={endpoint.follow_latest}
-            aria-label={`${endpoint.slug} 自动跟随新版`} disabled={followBusy}
+            aria-label={`${endpoint.slug} 自动跟随新版`} disabled={endpointBusy}
             title={`开启后，新请求使用最新兼容的已发布版本。关闭后固定使用 v${endpoint.version}。`}
-            onClick={() => void toggleFollowLatest(endpoint)}>
+            onClick={() => void updateEndpoint(endpoint, { follow_latest: !endpoint.follow_latest })}>
             {endpoint.follow_latest ? "自动跟随新版" : `固定 v${endpoint.version}`}
           </button>
-          <button className="button ghost compact" onClick={() => rotate(endpoint)}><RotateCw size={14} />轮换密钥</button>
-          <button className={`button compact ${endpoint.is_active ? "danger" : "secondary"}`} onClick={() => toggle(endpoint)}>{endpoint.is_active ? <PowerOff size={14} /> : <Power size={14} />}{endpoint.is_active ? "停用" : "启用"}</button>
+          <button className="button ghost compact" type="button" disabled={endpointBusy} onClick={() => void rotate(endpoint)}><RotateCw size={14} />轮换密钥</button>
+          <button className={`button compact ${endpoint.is_active ? "danger" : "secondary"}`} type="button" disabled={endpointBusy}
+            onClick={() => void updateEndpoint(endpoint, { is_active: !endpoint.is_active })}>{endpoint.is_active ? <PowerOff size={14} /> : <Power size={14} />}{endpoint.is_active ? "停用" : "启用"}</button>
+          <button className="button danger compact" type="button" disabled={endpointBusy} onClick={() => void removeEndpoint(endpoint)}><Trash2 size={14} />删除</button>
         </footer>
       </article></TiltSurface>;
     })}</div> : <EmptyState icon={Zap} title="还没有 Endpoint" description="进入一个已发布且当前可运行的 Skill 版本，点击“发布为 API”。" />}

@@ -568,7 +568,9 @@ def _prepare_file_job(
 
 def _active_endpoint(db: Session, endpoint_slug: str, endpoint_key: str | None) -> Endpoint:
     endpoint = db.scalar(
-        select(Endpoint).where(Endpoint.slug == endpoint_slug, Endpoint.is_active.is_(True))
+        select(Endpoint).where(
+            Endpoint.slug == endpoint_slug, Endpoint.is_active.is_(True), Endpoint.deleted_at.is_(None),
+        )
     )
     if endpoint is None:
         raise HTTPException(status_code=404, detail="Endpoint not found")

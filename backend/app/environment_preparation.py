@@ -4,8 +4,6 @@ import hashlib
 import json
 import re
 import ast
-import io
-import zipfile
 import sys
 from datetime import timedelta
 from sqlalchemy import update
@@ -14,6 +12,7 @@ from .config import settings
 from .environment_capabilities import CAPABILITIES, capability_requirements
 from .models import PreparedEnvironment, SkillEnvironmentBinding, utcnow
 from .environment_failures import transient_build_failure
+from .python_dependencies import analyze_python_dependencies, packaged_python_imports
 
 POLICY_VERSION = 1
 
@@ -136,27 +135,6 @@ def analyze_capabilities(skill_md, manifest):
     return analysis
 
 
-def package_import_hints(package):
-    """Read bounded Python source without importing or executing Skill code."""
-    modules = set()
-    remaining = 1024 * 1024
-    with zipfile.ZipFile(io.BytesIO(package)) as archive:
-        for info in archive.infolist():
-            if not info.filename.endswith('.py') or info.file_size > min(256 * 1024, remaining):
-                continue
-            remaining -= info.file_size
-            try:
-                tree = ast.parse(archive.read(info).decode('utf-8-sig'))
-            except (SyntaxError, UnicodeDecodeError):
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    modules.update(alias.name.split('.')[0] for alias in node.names)
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    modules.add(node.module.split('.')[0])
-    return sorted({IMPORT_CAPABILITIES[name] for name in modules if name in IMPORT_CAPABILITIES})
-
-
 def environment_spec(capabilities, base_image=None, *, python_requirements=None, python_imports=None, layout=None):
     base = base_image or settings.environment_minimal_base_image or settings.environment_base_image
     if layout is None and settings.environment_minimal_base_image and base == settings.environment_minimal_base_image:
@@ -212,25 +190,35 @@ def enqueue_environment(db, spec, error=None):
     return requeue_failed_environment(db, env) if error is None else env
 
 
+def analyze_version_environment(version, package):
+    analysis = analyze_capabilities(version.skill_md, version.manifest or {})
+    source_imports = packaged_python_imports(package) if package is not None else {}
+    analysis['source_capabilities'] = sorted({IMPORT_CAPABILITIES[name] for name in source_imports if name in IMPORT_CAPABILITIES})
+    caps = analysis['declared_capabilities'] + analysis['inferred_capabilities'] + analysis['source_capabilities']
+    try:
+        analysis.update(analyze_python_dependencies(
+            version.skill_md, version.manifest or {}, package,
+            source_imports=source_imports, provided_imports=IMPORT_CAPABILITIES,
+        ))
+        analysis['warnings'] = (
+            ['有未确认的 Python 导入，可在 requirements.txt 中声明对应的发行包。']
+            if analysis['unresolved_imports'] else []
+        )
+        spec = environment_spec(caps, python_requirements=analysis['python_requirements'], python_imports=analysis['python_imports'])
+        error = None
+    except ValueError as exc:
+        error = str(exc)
+        spec = {'policy': POLICY_VERSION, 'base_image': settings.environment_base_image,
+                'capabilities': sorted(set(caps)), 'analysis_error': error}
+    return analysis, spec, error
+
+
 def bind_version_environment(db, version, *, package=None):
     if version.environment_binding is not None:
         return requeue_failed_environment(db, version.environment_binding.environment)
     if not settings.environment_preparation_enabled or version.execution_mode != 'sandbox_required':
         return None
-    analysis = analyze_capabilities(version.skill_md, version.manifest or {})
-    analysis['source_capabilities'] = package_import_hints(package) if package is not None else []
-    caps = analysis['declared_capabilities'] + analysis['inferred_capabilities'] + analysis['source_capabilities']
-    try:
-        from .python_dependencies import analyze_python_dependencies
-        python_analysis = analyze_python_dependencies(version.skill_md, version.manifest or {}, package)
-        analysis.update(python_analysis)
-        analysis['unresolved_imports'] = []
-        analysis['warnings'] = []
-        spec = environment_spec(caps, python_requirements=python_analysis['python_requirements'], python_imports=python_analysis['python_imports'])
-        error = None
-    except ValueError as exc:
-        spec = {'policy': POLICY_VERSION, 'base_image': settings.environment_base_image, 'capabilities': sorted(set(caps))}
-        error = str(exc)
+    analysis, spec, error = analyze_version_environment(version, package)
     env = enqueue_environment(db, spec, error)
     version.environment_binding = SkillEnvironmentBinding(environment=env, analysis=analysis)
     db.flush()

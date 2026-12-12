@@ -171,7 +171,11 @@ class SkillVersion(TimestampMixin, Base):
             return {"status": "legacy", "capabilities": [], "message": "Uses platform runtime preflight"}
         env = binding.environment
         return {"status": env.status, "digest": env.digest, "capabilities": env.spec.get("capabilities", []),
-                "message": env.error_message, "analysis": binding.analysis}
+                "message": env.error_message, "analysis": binding.analysis,
+                "layout": env.spec.get("layout", "legacy"),
+                "base_image": env.spec.get("base_image"), "image_id": env.image_id,
+                "python_packages": [{"name": p["name"], "version": p["version"]}
+                                    for p in (env.inventory or {}).get("python_lock", [])]}
 
     @property
     def skill_name(self) -> str:
@@ -376,15 +380,25 @@ class Endpoint(TimestampMixin, Base):
     owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     skill_id: Mapped[str] = mapped_column(ForeignKey("skills.id"), index=True)
     skill_version_id: Mapped[str] = mapped_column(ForeignKey("skill_versions.id"), index=True)
-    slug: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    slug: Mapped[str] = mapped_column(String(100))
     name: Mapped[str] = mapped_column(String(160))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     follow_latest: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     api_key_prefix: Mapped[str] = mapped_column(String(16))
     api_key_hash: Mapped[str] = mapped_column(String(64))
 
     skill: Mapped[Skill] = relationship()
     skill_version: Mapped[SkillVersion] = relationship()
+
+
+Index(
+    "uq_endpoints_live_slug",
+    Endpoint.slug,
+    unique=True,
+    postgresql_where=Endpoint.deleted_at.is_(None),
+    sqlite_where=Endpoint.deleted_at.is_(None),
+)
 
 
 class Conversation(TimestampMixin, Base):

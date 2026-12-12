@@ -233,6 +233,44 @@ def wait_for_install(installer, deadline):
     raise TimeoutError('Environment preparation exceeded its total budget during dependency installation')
 
 
+def python_build_requirements(spec):
+    from .environment_requests import preferred_requirements
+
+    requests = spec.get('python_requirements', []) + [w['name']+'=='+w['version'] for w in spec['wheels']]
+    requests = preferred_requirements(requests, spec.get('capability_packages', []))
+    if 'data.tabular' in spec['capabilities'] and not spec.get('layout'):
+        requests.append('pandas')
+    return requests
+
+
+def probe_environment(client, image_id, spec, attempt, deadline):
+    from .environment_capabilities import resolve_capabilities
+
+    probe = Path(__file__).with_name('environment_probe.py').read_text(encoding='utf-8')
+    checks = '\n'.join(EXTENSIONS[cap]['probe'] for cap in spec['capabilities'] if cap in EXTENSIONS)
+    imports = 'import importlib\n' + '\n'.join(
+        'importlib.import_module('+repr(name)+')' for name in spec.get('python_imports', []))
+    if any(r.lower().startswith(('opencv-python', 'opencv_python')) for r in spec.get('python_requirements', [])):
+        imports += "\nimport cv2,numpy as np; assert cv2.cvtColor(np.zeros((2,2,3),dtype=np.uint8),cv2.COLOR_BGR2GRAY).shape==(2,2)"
+    container = run_container(client, image=image_id, argv=['python3', '-I', '-c', checks+'\n'+imports+'\n'+probe], attempt=attempt)
+    try:
+        container.start()
+        wait_container(container, deadline)
+        inventory = json.loads(container.logs().decode())
+        supported = set(resolve_capabilities(inventory['providers']))
+        missing = set(spec['capabilities']) - supported
+        if missing:
+            raise ValueError('Capability probes failed: ' + ', '.join(sorted(missing)))
+        inventory.update(capabilities=sorted(supported), image_id=image_id,
+                         environment_layout=spec.get('layout', 'legacy'), requested_capabilities=spec['capabilities'])
+        return inventory
+    finally:
+        try:
+            container.remove(force=True)
+        except Exception:
+            logging.getLogger(__name__).exception('Build probe cleanup failed attempt=%s', attempt)
+
+
 def build_environment(client, spec, attempt, on_probing=lambda: None):
     # Reject tampered DB specs and stale catalog policy; DB is not executable authority.
     if spec != environment_spec(spec['capabilities'], spec['base_image'], python_requirements=spec.get('python_requirements'), python_imports=spec.get('python_imports'), layout=spec.get('layout')):
@@ -258,11 +296,7 @@ def build_environment(client, spec, attempt, on_probing=lambda: None):
         wheels = spec['wheels']
         if generic:
             resolver = Path(__file__).with_name('python_dependency_resolver.py').read_text(encoding='utf-8-sig')
-            requests = spec.get('python_requirements',[]) + [w['name']+'=='+w['version'] for w in wheels]
-            from .environment_requests import preferred_requirements
-            requests = preferred_requirements(requests, spec.get('capability_packages', []))
-            if 'data.tabular' in spec['capabilities'] and not spec.get('layout'):
-                requests.append('pandas')  # Required by the platform's functional capability probe.
+            requests = python_build_requirements(spec)
             from .environment_resolution_cache import resolution_key, read_resolution, write_resolution
             cache_root = os.environ.get('SKILLGO_WHEEL_CACHE_DIR')
             key = resolution_key(base.id, requests, resolver)
@@ -336,27 +370,7 @@ subprocess.run(['sleep','infinity'],check=True)
         else:
             image_id = base.id
         on_probing()
-        probe = Path(__file__).with_name('environment_probe.py').read_text(encoding='utf-8')
-        checks = '\n'.join(EXTENSIONS[cap]['probe'] for cap in spec['capabilities'] if cap in EXTENSIONS)
-        import_checks = 'import importlib\n' + '\n'.join('importlib.import_module('+repr(n)+')' for n in spec.get('python_imports',[]))
-        if any(r.lower().startswith(('opencv-python', 'opencv_python')) for r in spec.get('python_requirements', [])):
-            import_checks += "\nimport cv2,numpy as np; assert cv2.cvtColor(np.zeros((2,2,3),dtype=np.uint8),cv2.COLOR_BGR2GRAY).shape==(2,2)"
-        if any(r.lower().startswith(('opencv-python', 'opencv_python')) for r in spec.get('python_requirements', [])):
-            import_checks += "\nimport cv2,numpy as np; assert cv2.cvtColor(np.zeros((2,2,3),dtype=np.uint8),cv2.COLOR_BGR2GRAY).shape==(2,2)"
-        probe_container = run_container(client, image=image_id, argv=['python3', '-I', '-c', checks+'\n'+import_checks+'\n'+probe], attempt=attempt)
-        containers.append(probe_container)
-        probe_container.start()
-        wait_container(probe_container, deadline)
-        inventory = json.loads(probe_container.logs().decode())
-        from .environment_capabilities import resolve_capabilities
-        supported = set(resolve_capabilities(inventory['providers']))
-        missing = set(spec['capabilities']) - supported
-        if missing:
-            raise ValueError('Capability probes failed: ' + ', '.join(sorted(missing)))
-        inventory['capabilities'] = sorted(supported)
-        inventory['image_id'] = image_id
-        inventory['environment_layout'] = spec.get('layout', 'legacy')
-        inventory['requested_capabilities'] = spec['capabilities']
+        inventory = probe_environment(client, image_id, spec, attempt, deadline)
         if generic:
             inventory['python_lock'] = wheels
             inventory['python_requirements'] = spec.get('python_requirements',[])

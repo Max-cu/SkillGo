@@ -5,6 +5,8 @@ import secrets
 import time
 from datetime import timedelta
 from uuid import uuid4
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 # The controller has no authentication endpoint and must not receive the API's
 # signing key. Satisfy shared production config validation with an ephemeral,
@@ -15,9 +17,11 @@ if __name__ == '__main__':
 from sqlalchemy import select, update
 from .config import settings
 from .database import SessionLocal, initialize_schema
-from .models import PreparedEnvironment, utcnow
-from .environment_builder import build_environment
+from .models import PreparedEnvironment, SkillEnvironmentBinding, SkillVersion, utcnow
+from .environment_builder import build_environment, probe_environment, python_build_requirements
 from .environment_failures import transient_build_failure
+from .environment_preparation import environment_spec
+from .python_dependencies import requirements_satisfied
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +73,14 @@ def claim_environment():
         return (row.digest, row.spec, token) if changed.rowcount else None
 
 
-def finish_attempt(digest, attempt, **values):
+def finish_attempt(digest, attempt, *, reused_from=None, **values):
     with SessionLocal() as db:
+        if reused_from is not None:
+            source = db.scalar(select(PreparedEnvironment).where(
+                PreparedEnvironment.digest == reused_from).with_for_update())
+            if (source is None or source.status != 'ready' or source.image_id != values['image_id']
+                    or (source.inventory or {}).get('cleanup_requested')):
+                return False
         env = db.scalar(select(PreparedEnvironment).where(
             PreparedEnvironment.digest == digest).with_for_update())
         if env is not None and (env.inventory or {}).get('cleanup_requested') and 'inventory' in values:
@@ -81,6 +91,63 @@ def finish_attempt(digest, attempt, **values):
         db.commit()
         if not result.rowcount:
             raise EnvironmentBuildLeaseLost('Environment build lease lost')
+        return True
+
+
+def reuse_prepared_environment(client, digest, spec, attempt):
+    """Verify an earlier image for this Skill without resolving or installing again."""
+    if spec != environment_spec(spec['capabilities'], spec['base_image'],
+                                python_requirements=spec.get('python_requirements'),
+                                python_imports=spec.get('python_imports'), layout=spec.get('layout')):
+        return False
+    relevant_skills = select(SkillVersion.skill_id).join(SkillEnvironmentBinding).where(
+        SkillEnvironmentBinding.environment_digest == digest)
+    prior_digests = select(SkillEnvironmentBinding.environment_digest).join(SkillVersion).where(
+        SkillVersion.skill_id.in_(relevant_skills))
+    with SessionLocal() as db:
+        candidates = db.scalars(select(PreparedEnvironment).where(
+            PreparedEnvironment.digest.in_(prior_digests),
+            PreparedEnvironment.status == 'ready',
+            PreparedEnvironment.image_id.is_not(None),
+            PreparedEnvironment.spec['base_image'].as_string() == spec['base_image'],
+        ).order_by(PreparedEnvironment.updated_at.desc()).limit(12)).all()
+    requirements = python_build_requirements(spec)
+    requested_names = {canonicalize_name(Requirement(value).name) for value in requirements}
+    variable_keys = {'capabilities', 'capability_packages', 'python_requirements', 'python_imports', 'python_policy'}
+    fixed = {k: v for k, v in spec.items() if k not in variable_keys}
+    deadline = time.monotonic() + 45
+    for candidate in candidates:
+        if time.monotonic() >= deadline:
+            break
+        previous = candidate.inventory or {}
+        if (previous.get('cleanup_requested')
+                or {k: v for k, v in candidate.spec.items() if k not in variable_keys} != fixed
+                or candidate.spec.get('python_policy', 1) != spec.get('python_policy', 1)
+                or not set(spec['capabilities']).issubset(previous.get('capabilities', []))
+                or not requirements_satisfied(requirements, previous)):
+            continue
+        previous_requests = python_build_requirements(candidate.spec)
+        if not {canonicalize_name(Requirement(value).name) for value in previous_requests} <= requested_names:
+            continue
+        image = candidate.image_id
+        try:
+            inventory = probe_environment(client, image, spec, attempt, deadline)
+            if not requirements_satisfied(requirements, inventory):
+                continue
+        except Exception as exc:
+            logger.info('Prepared image did not satisfy new environment probe digest=%s error=%s', candidate.digest, exc)
+            continue
+        for key in ('python_lock', 'python_dependency_layout'):
+            if key in previous:
+                inventory[key] = previous[key]
+        inventory.update(python_requirements=spec.get('python_requirements', []),
+                         python_imports=spec.get('python_imports', []), python_imports_verified=True,
+                         reused_environment_digest=candidate.digest)
+        if finish_attempt(digest, attempt, reused_from=candidate.digest, status='ready',
+                          image_id=image, inventory=inventory, error_message=None):
+            logger.info('Reused environment digest=%s source=%s', digest, candidate.digest)
+            return True
+    return False
 
 
 def process_one(client):
@@ -91,6 +158,8 @@ def process_one(client):
     transient_attempts = 0
     while True:
         try:
+            if reuse_prepared_environment(client, digest, spec, attempt):
+                return True
             image, inventory = build_environment(client, spec, attempt,
                 on_probing=lambda: finish_attempt(digest, attempt, status='probing'))
             finish_attempt(digest, attempt, status='ready', image_id=image, inventory=inventory, error_message=None)

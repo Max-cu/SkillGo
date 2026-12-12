@@ -282,7 +282,63 @@ def test_source_analysis_does_not_execute_script():
     with zipfile.ZipFile(out,'w') as z:
         z.writestr('scripts/make.py', "import qrcode\nraise RuntimeError('must not execute')")
         z.writestr('requirements.txt','evil-package @ https://internal.example/private')
-    assert prep.package_import_hints(out.getvalue()) == ['image.qr']
+    analysis, _, _ = prep.analyze_version_environment(SimpleNamespace(skill_md='', manifest={}), out.getvalue())
+    assert analysis['source_capabilities'] == ['image.qr']
+
+
+@pytest.mark.parametrize('scenario', ['compatible', 'failed_probe', 'different_skill', 'cleanup', 'version_mismatch'])
+def test_reuse_checks_image_and_skill_before_skipping_build(db, monkeypatch, scenario):
+    from app.models import SkillEnvironmentBinding
+
+    old = version(db)
+    old_spec = prep.environment_spec([], BASE, python_requirements=['python-tds'])
+    previous = prep.enqueue_environment(db, old_spec)
+    previous.status = 'ready'
+    previous.image_id = 'sha256:' + 'b' * 64
+    previous.inventory = {
+        'python_distributions': {'python-tds': '1.15.0'},
+        'python_lock': [{'name': 'python-tds', 'version': '1.15.0', 'sha256': '0' * 64}],
+        'cleanup_requested': scenario == 'cleanup',
+    }
+    old.environment_binding = SkillEnvironmentBinding(environment=previous)
+    if scenario == 'different_skill':
+        new = version(db, 'other')
+    else:
+        new = SkillVersion(skill_id=old.skill_id, created_by_id=old.created_by_id, version='1.1.0',
+                           package_sha256='1' * 64, package_path='v2.zip', manifest={}, skill_md='test')
+        db.add(new)
+    required = 'python-tds>=2' if scenario == 'version_mismatch' else 'python-tds'
+    spec = prep.environment_spec([], BASE, python_requirements=[required], python_imports=['pytds'])
+    queued = prep.enqueue_environment(db, spec)
+    new.environment_binding = SkillEnvironmentBinding(environment=queued)
+    db.commit()
+    calls = []
+
+    def probe(client, image_id, requested, attempt, deadline):
+        calls.append(('probe', image_id, requested['python_imports']))
+        if scenario == 'failed_probe':
+            raise ValueError('missing import')
+        return {'python_distributions': {'python-tds': '1.15.0'}}
+
+    def build(client, requested, attempt, on_probing):
+        calls.append(('build',))
+        on_probing()
+        return 'sha256:' + 'c' * 64, {}
+
+    monkeypatch.setattr(worker, 'probe_environment', probe)
+    monkeypatch.setattr(worker, 'build_environment', build)
+    assert worker.process_one(None)
+    db.expire_all()
+    assert queued.status == 'ready'
+    expected_probe = ('probe', previous.image_id, ['pytds'])
+    if scenario == 'compatible':
+        assert calls == [expected_probe]
+        assert queued.image_id == previous.image_id
+        assert queued.inventory['reused_environment_digest'] == previous.digest
+        assert new.environment_preparation['python_packages'] == [{'name': 'python-tds', 'version': '1.15.0'}]
+    else:
+        assert calls == ([expected_probe, ('build',)] if scenario == 'failed_probe' else [('build',)])
+        assert queued.image_id != previous.image_id
 
 
 def test_revoked_environment_cannot_be_reused(db):

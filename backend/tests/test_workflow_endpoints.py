@@ -51,6 +51,29 @@ def deploy_endpoint(client, headers, version: dict, *, slug: str) -> dict:
     return response.json()
 
 
+def test_delete_workflow_endpoint_keeps_queued_job_and_its_binding(
+    client, user_headers, owner_headers, monkeypatch,
+):
+    monkeypatch.setattr(config, "settings", replace(config.settings, sandbox_worker_enabled=True))
+    _, version = publish_sandbox_skill(client, user_headers, owner_headers, slug="retire-workflow")
+    endpoint = deploy_endpoint(client, user_headers, version, slug="retire-workflow-api")
+    calls = {"X-SkillGo-Key": endpoint["api_key"], "Idempotency-Key": "first-request"}
+    path = "/api/v1/workflow-endpoints/retire-workflow-api/jobs"
+    created = client.post(path, headers=calls, data={"instruction": "Review this document"})
+    assert created.status_code == 202, created.text
+    job_id = created.json()["id"]
+
+    assert client.delete(f"/api/v1/endpoints/{endpoint['id']}", headers=user_headers).status_code == 204
+    assert client.post(path, headers=calls, data={"instruction": "Review this document"}).status_code == 404
+    assert client.get(f"{path}/{job_id}", headers=calls).status_code == 404
+    job = client.get(f"/api/v1/jobs/{job_id}", headers=user_headers)
+    assert job.status_code == 200
+    assert job.json()["status"] == "queued"
+    with SessionLocal() as db:
+        binding = db.scalar(select(WorkflowEndpointRequest).where(WorkflowEndpointRequest.job_id == job_id))
+        assert binding.endpoint_id == endpoint["id"]
+
+
 def register_user(client, *, email: str, display_name: str) -> dict[str, str]:
     response = client.post(
         "/api/v1/auth/register",

@@ -44,13 +44,16 @@ Content-Type: application/json
 - `active_version` 和 `active_version_id` 显示当前调用版本。没有可用的兼容版本时，跟随模式的调用返回 `503` 和 `NO_ACTIVE_SKILL_VERSION`。
 - 常见错误：`409` slug 已占用；`422` 版本不是可外放类型；`409` + `RUNTIME_UNAVAILABLE` 运行环境未就绪。
 
-### 列出 / 停用启用 / 轮换密钥
+### 管理 Endpoint
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/v1/endpoints` | 列出自己拥有的 Endpoint（管理员可见全部）。可用 `skill_id` 筛选 |
 | `PATCH` | `/api/v1/endpoints/{id}` | 用 `is_active` 停用或启用。用 `follow_latest` 切换版本策略。停用后调用返回 `404` |
 | `POST` | `/api/v1/endpoints/{id}/rotate-key` | 立即作废旧密钥并返回新明文密钥 |
+| `DELETE` | `/api/v1/endpoints/{id}` | 删除 Endpoint，成功返回 `204`。所有者和管理员可操作 |
+
+删除后，原密钥立即失效，端点也无法再用于查询任务。已创建的任务、产物和调用记录可继续在平台查看。重新使用同一个 slug 创建端点时，会生成新的密钥。
 
 ## 2. 创建异步任务
 

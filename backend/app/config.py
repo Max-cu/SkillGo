@@ -117,8 +117,7 @@ class Settings:
         os.getenv("SKILLGO_SANDBOX_WORKER_MAX_ATTEMPTS", "3")
     )
     sandbox_job_timeout_seconds: int = int(
-        # 0 disables the task wall-clock budget; runaway protection still
-        # relies on the turn cap and idle checks.
+        # 0 disables the task wall-clock budget. Idle and loop checks still apply.
         os.getenv("SKILLGO_SANDBOX_JOB_TIMEOUT_SECONDS", "0")
     )
     sandbox_command_timeout_seconds: int = int(
@@ -136,16 +135,15 @@ class Settings:
     # A reasoning turn may now contain several native tool calls. Keep the
     # model-turn budget separate from the sandbox-operation budget so a useful
     # batch is not reported as several rounds of "thinking".
-    # 0 disables the caps; complex Skills may legitimately need more than
-    # a hundred reasoning turns.
+    # Each cap is opt-in. A zero value leaves that count unlimited.
     sandbox_max_agent_turns: int = int(
         os.getenv(
             "SKILLGO_SANDBOX_MAX_AGENT_TURNS",
-            os.getenv("SKILLGO_SANDBOX_MAX_AGENT_STEPS", "300"),
+            os.getenv("SKILLGO_SANDBOX_MAX_AGENT_STEPS", "0"),
         )
     )
     sandbox_max_agent_tool_calls: int = int(
-        os.getenv("SKILLGO_SANDBOX_MAX_AGENT_TOOL_CALLS", "480")
+        os.getenv("SKILLGO_SANDBOX_MAX_AGENT_TOOL_CALLS", "0")
     )
     sandbox_memory: str = os.getenv("SKILLGO_SANDBOX_MEMORY", "768m")
     sandbox_nano_cpus: int = int(os.getenv("SKILLGO_SANDBOX_NANO_CPUS", "1000000000"))

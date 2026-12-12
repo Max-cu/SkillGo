@@ -66,9 +66,10 @@ Worker 通过数据库租约领取任务并持续心跳，每次尝试都有独�
 SkillGo 将环境准备交给独立的 `environment-worker`，任务容器内常见的临时 pip/npm 安装命令会被拦截。
 
 - **能力目录**：覆盖 PDF、Office、图像、表格、中文字体、Markdown、二维码、条形码、XML 等能力。任务运行前通过探针确认实际可用性。
-- **Python 依赖**：支持声明、`requirements.txt` 和部分导入/安装示例分析。解析器从公共 PyPI 解析兼容 wheel，保留底座版本约束，校验哈希后离线安装并验证候选环境。
+- **Python 依赖**。平台静态读取包内的 Python 导入语句，不执行脚本。单个文件最多 256 KiB，累计最多 1 MiB。已知导入名会映射到发行包，未识别的模块会在版本页提示。动态导入或特殊包名请在 `SKILL.md` 同目录的 `requirements.txt` 中声明。该文件支持按 Linux x86_64 目标筛选操作系统和架构条件。
+- **安装与重试**。解析器从公共 PyPI 解析兼容 wheel，保留底座版本约束，校验哈希后离线安装并验证候选环境。版本页显示所需依赖或已安装的包和版本。准备失败后，手动重试会重新分析原始版本包。
 - **明确失败**：不支持任意 URL、本地路径、源码包构建或直接执行 Skill 的安装脚本；无法解析或与底座冲突的依赖会报错，不静默替换已有环境。
-- **环境复用**：环境规格与准备结果绑定到版本，兼容任务可复用准备镜像；任务按不可变镜像 ID 执行。
+- **环境复用**。环境规格相同的版本可共享准备结果。规格变化时，平台会查找同一 Skill 的已有镜像，核对基础镜像、依赖版本和能力，再验证新版本要求的导入和功能。验证通过后复用镜像，否则按正常流程构建。任务按不可变镜像 ID 执行。
 - **运行中升级**：Agent 可请求补充平台能力或 Python 依赖，每个任务最多两次实际升级尝试。成功后在新环境恢复工作文件，继续任务并重新验证结果；不会恢复进程或 `/tmp`。
 
 环境准备**默认关闭**，需要配置基础镜像并启动 `environments` profile。能力目录和 Python 依赖解析的实现分别见 [`environment_capabilities.py`](../backend/app/environment_capabilities.py)、[`python_dependencies.py`](../backend/app/python_dependencies.py) 与 [`environment_builder.py`](../backend/app/environment_builder.py)。当前环境缓存面向单 Docker 主机，不提供跨主机镜像分发。

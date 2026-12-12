@@ -76,6 +76,45 @@ def test_api_endpoint_follows_published_version_and_can_be_pinned(
     assert invoke() == first_version["id"]
 
 
+def test_delete_endpoint_revokes_key_and_preserves_run_history(
+    client, user_headers, owner_headers, fake_model_gateway,
+):
+    _, version = publish_skill(client, user_headers, owner_headers)
+    settings = {"version_id": version["id"], "name": "Temporary endpoint", "slug": "delete-runtime"}
+    endpoint = client.post("/api/v1/endpoints", headers=user_headers, json=settings).json()
+    calls = {"X-SkillGo-Key": endpoint["api_key"]}
+    payload = {"input": {"content": "hello"}}
+    invoked = client.post("/api/v1/invoke/delete-runtime", headers=calls, json=payload)
+    assert invoked.status_code == 200
+    run_path = f"/api/v1/runs/{invoked.json()['run_id']}"
+    endpoint_path = f"/api/v1/endpoints/{endpoint['id']}"
+
+    stranger = client.post("/api/v1/auth/register", json={
+        "email": make_email("stranger"),
+        "display_name": "Stranger",
+        "password": make_password("stranger"),
+    }).json()
+    assert client.delete(endpoint_path, headers={"Authorization": f"Bearer {stranger['access_token']}"}).status_code == 404
+    assert client.delete(endpoint_path, headers=user_headers).status_code == 204
+    assert client.delete(endpoint_path, headers=user_headers).status_code == 404
+    assert client.patch(endpoint_path, headers=owner_headers, json={"is_active": True}).status_code == 404
+    assert client.post(endpoint_path + "/rotate-key", headers=owner_headers).status_code == 404
+    assert client.get("/api/v1/endpoints", headers=user_headers).json() == []
+    assert client.get("/api/v1/endpoints", headers=owner_headers).json() == []
+    assert client.post("/api/v1/invoke/delete-runtime", headers=calls, json=payload).status_code == 404
+    saved = client.get(run_path, headers=user_headers)
+    assert saved.status_code == 200
+    assert saved.json()["endpoint_slug"] == "delete-runtime"
+    assert saved.json()["output"] == {"summary": "Summary: hello"}
+
+    created = client.post("/api/v1/endpoints", headers=user_headers, json=settings)
+    assert created.status_code == 201, created.text
+    replacement = created.json()
+    assert replacement["id"] != endpoint["id"]
+    assert client.post("/api/v1/invoke/delete-runtime", headers=calls, json=payload).status_code == 401
+    assert client.delete(f"/api/v1/endpoints/{replacement['id']}", headers=owner_headers).status_code == 204
+
+
 def test_console_run_and_endpoint_invocation(
     client, user_headers, owner_headers, fake_model_gateway
 ):
