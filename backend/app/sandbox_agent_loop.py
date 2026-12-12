@@ -25,6 +25,7 @@ from .agent_kernel import AgentSession, ToolCallContext, ToolPipeline
 from .agent_protocol import build_execution_protocol
 from .agent_policy import AgentExecutionState, PRE_PLAN_INSPECTION_HINT, action_fingerprint, is_reference_path
 from .agent_context import project_context, estimate_tokens
+from .result_memory import recall_result
 from .context_observation import safe_observe_context, provider_usage
 from .skill_phase_contracts import stage_contracts, available_reference_paths, expand_reference_actions
 from .workflow_tools import run_verifier, snapshot_step_files, effective_instruction
@@ -48,6 +49,8 @@ from .sandbox_tool_registry import (
     BINARY_DOCUMENT_SUFFIXES,
     validate_agent_action as _validate_agent_action,
     normalize_agent_action,
+    validate_native_group,
+    TOOL_NAMES,
 )
 from .workflow_execution import add_job_event, set_step
 from .failure_diagnostics import (
@@ -124,6 +127,9 @@ def _safe_tool_event(action_name: str, action: dict[str, Any]) -> tuple[str, str
     path = str(action.get("path") or "")[:500]
     if action_name in {'request_capability', 'request_python_dependencies'}:
         return '准备运行能力', str(action.get('capability', '')), {'tool': action_name, 'capability': action.get('capability')}
+    if action_name == "recall_result":
+        operation = action.get("operation")
+        return "查阅历史结果", f"工具操作 {operation}", {"tool": action_name, "source_operation": operation}
     if action_name == "read_skill":
         index = int(action.get("skill_index") or 0)
         return "读取 Skill 指南", f"正在加载第 {index} 个 Skill 的完整执行说明", {"tool": action_name, "skill_index": index}
@@ -714,7 +720,11 @@ async def _run_agent_loop(
         for context, executed in zip(skill_contexts, resume['fixed_executed']): context['fixed_executed'] = executed
         job.memory.data = {**job.memory.data, **resume['memory']}
         db.commit()
-        messages.append({'role': 'user', 'content': 'The Worker recovered a verified persistent workspace snapshot. Continue the next turn; completed tool results are preserved. Processes and /tmp were not restored.'})
+        history_note = ('Earlier history was shortened. Use recall_result and workspace evidence; '
+                        'do not repeat previously completed operations. '
+                        if resume.get('omitted_history_messages') else '')
+        messages.append({'role': 'user', 'content': 'The Worker recovered a verified persistent workspace snapshot. '
+                         + history_note + 'Continue the next turn. Processes and /tmp were not restored.'})
     else:
         # Fresh attempt: seed context with the current workspace tree. A listing
         # failure degrades to an empty tree (the agent can still list via tools)
@@ -778,6 +788,7 @@ async def _run_agent_loop(
             try:
                 await save_checkpoint(db, job, sandbox, {
                     'next_turn': turn_number, 'messages': messages,
+                    'omitted_history_messages': (resume or {}).get('omitted_history_messages', 0),
                     'execution_state': state_to_json(execution_state),
                     'versions': [x['skill_version_id'] for x in job.selected_skills], 'model_name': job.model_name,
                     'repeated_action': repeated_action, 'repeat_count': repeat_count,
@@ -841,6 +852,7 @@ async def _run_agent_loop(
                 skill_contexts=skill_contexts, loaded=execution_state.loaded_skills,
                 completed=execution_state.completed_skill_indexes,
                 max_tokens=input_budget, tool_tokens=tool_tokens,
+                result_memory=execution_state.result_memory,
                 initial_exchange_reserve=2048, diagnostics=budget_diagnostics)
         except ValueError as exc:
             reasoning_event.status = 'failed'
@@ -916,7 +928,9 @@ async def _run_agent_loop(
                 if not delivery_error:
                     delivery_request = calls[0][1]['delivery']
         batch = None
-        batch_turn_error = None
+        batch_turn_error = validate_native_group(
+            [action for _, action in calls], plan_required=execution_state.plan_required,
+        )
         if any(action.get('action') in {'read_files', 'run_commands', 'run_skill_workflow'} for _, action in calls):
             if len(calls) != 1:
                 batch_turn_error = 'Call read_files, run_commands or run_skill_workflow alone in a reasoning turn.'
@@ -1003,20 +1017,16 @@ async def _run_agent_loop(
         reasoning_event.status = "failed" if action_feedback else "succeeded"
         reasoning_event.detail = ("模型回复没有可执行的工具名称，下一轮将重新调用"
                                   if action_feedback else f"已规划 {len(calls)} 个工具操作")
-        summary_source = ""
-        if isinstance(result.assistant_message, dict):
-            for field in ("reasoning_content", "content"):
-                value = result.assistant_message.get(field)
-                if isinstance(value, str) and value.strip():
-                    summary_source = value
-                    break
+        # Provider reasoning belongs only in the model exchange. Public event
+        # summaries contain known tool names, never arguments or private text.
+        names = [action["action"] for _, action in calls if action.get("action") in TOOL_NAMES]
         reasoning_event.data = {
             **(reasoning_event.data or {}),
             "planned_operations": len(calls),
             "duration_ms": _event_duration_ms(reasoning_started_at),
         }
-        if summary_source:
-            reasoning_event.data["summary"] = " ".join(summary_source.split())[:160]
+        if names:
+            reasoning_event.data["summary"] = " → ".join(dict.fromkeys(names))[:160]
         transport_stats = getattr(result, "transport_stats", None)
         if transport_stats:
             reasoning_event.data["model_transport"] = transport_stats
@@ -1073,6 +1083,7 @@ async def _run_agent_loop(
             # offload behavior. Their replies are collected locally so the
             # provider receives exactly one reply for the parent tool_call_id.
             messages = []
+        failed_call_index = None
         for call_index, (tool_call_id, action) in enumerate(calls, 1):
             tool_operation_count += 1
             if settings.sandbox_max_agent_tool_calls > 0 and tool_operation_count > settings.sandbox_max_agent_tool_calls:
@@ -1082,6 +1093,29 @@ async def _run_agent_loop(
                 )
             if job_cancelled():
                 raise AgentJobCancelled("Workflow job was cancelled")
+
+            if failed_call_index is not None and action.get("action") not in {
+                "list_files", "read_file", "read_skill", "recall_result",
+            }:
+                # The provider must receive a paired reply even for skipped
+                # actions. Do not record an unexecuted write as model progress.
+                payload = {
+                    "ok": False, "skipped": True, "error_code": "PRIOR_TOOL_FAILED",
+                    "failed_index": failed_call_index,
+                    "hint": "Not executed. Inspect the failed call and keep successful outputs before continuing.",
+                }
+                name = str(action["action"])
+                context = ToolCallContext(turn=turn_number, step=1, operation=tool_operation_count,
+                                          name=name, action=action, tool_call_id=tool_call_id)
+                agent_session.tool_call(context)
+                _append_tool_result(messages, result, name, payload, tool_call_id=tool_call_id)
+                agent_session.tool_result(context, payload)
+                add_job_event(db, job, "tool", "跳过后续操作", f"本轮第 {failed_call_index} 个工具失败，未执行此操作",
+                              status="skipped", data={"tool": name, "turn": turn_number,
+                                  "operation": tool_operation_count, "skipped": True,
+                                  "failed_index": failed_call_index, "error_code": "PRIOR_TOOL_FAILED"})
+                db.commit()
+                continue
 
             skip_plan = action.get("action") == "update_plan" and not execution_state.plan_required
             if skip_plan:
@@ -1382,6 +1416,9 @@ async def _run_agent_loop(
                 except (ModelGatewayError, SandboxRuntimeError) as exc:
                     payload = {'ok': False, 'error_code': exc.code, 'message': str(exc)}
                 payload = await _append_tool_result_with_offload(messages, result, action_name, payload, sandbox=sandbox, turn_number=turn_number, operation_number=tool_operation_count, tool_call_id=tool_call_id)
+            elif action_name == "recall_result":
+                payload = recall_result(execution_state.result_memory, action, execution_state.mutation_epoch)
+                _append_tool_result(messages, result, action_name, payload, tool_call_id=tool_call_id)
             elif action_name == "read_skill":
                 payload = execution_state.read_skill(
                     int(action.get("skill_index") or 0), skill_contexts
@@ -1892,6 +1929,8 @@ async def _run_agent_loop(
             agent_session.tool_result(context, payload)
             if isinstance(payload, dict) and (payload.get('ok') is False or payload.get('exit_code', 0) != 0):
                 recoverable_errors += 1
+                if not batch and len(calls) > 1 and not batch_turn_error and not delivery_error:
+                    failed_call_index = failed_call_index or call_index
             else:
                 recoverable_errors = 0
             if action_name in {'command', 'run_python', 'write_file', 'run_fixed_skill'} and execution_state.step_artifacts:

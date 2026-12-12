@@ -17,7 +17,7 @@ _ACTIONS = {
     'read_file', 'read_files', 'read_skill', 'write_file', 'write_json', 'command',
     'run_python', 'run_commands', 'run_skill_workflow', 'list_files', 'update_plan',
     'finish', 'block', 'run_verifier', 'record_validation', 'complete_skill',
-    'inspect_image', 'request_capability', 'request_python_dependencies',
+    'inspect_image', 'inspect_document', 'recall_result', 'request_capability', 'request_python_dependencies',
 }
 
 

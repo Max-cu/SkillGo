@@ -5,6 +5,7 @@ import json
 import hashlib
 from typing import Any
 from .skill_phase_contracts import reference_payloads
+from .result_memory import compact_exchange, result_index
 
 
 def _json_size(value: object) -> int:
@@ -73,6 +74,7 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
                     completed: set[int], max_tokens: int,
                     tool_tokens: int = 0, initial_exchange_reserve: int = 1024,
                     deduplicate_references: bool = True,
+                    result_memory: list[dict] | None = None,
                     diagnostics: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     pinned = messages[:2]
     # Single-Skill instructions already live in the pinned system message.
@@ -87,9 +89,10 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
     shelf_entries = state.pop('reference_shelf', []) or []
     # Only observation excerpts are expendable. Requirements, plan, validation
     # evidence and active guides remain intact or the request fails explicitly.
-    def memory_message(recent: list[dict], shelf: list[dict]) -> dict[str, Any]:
+    def memory_message(recent: list[dict], shelf: list[dict], recall: list[dict] | None = None) -> dict[str, Any]:
         return {"role": "user", "content": "Execution state and active Skill instructions (user requirements take precedence):\n" +
                 json.dumps({"checkpoint": {**state, 'recent_observations': recent,
+                                           **({"recallable_results": recall} if recall else {}),
                                            'reference_shelf': shelf},
                             "active_skills": active}, ensure_ascii=False)}
 
@@ -110,6 +113,19 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         return (fixed_bytes + _json_size([state_message])) // 2 + 1 + tool_tokens + reserve
 
     required = minimum_tokens(memory)
+    original_required = required
+    excerpt_count = 0
+    if required > max_tokens and result_memory and latest:
+        # Work on a projection only. Try progressively smaller log windows
+        # before rejecting the turn. The original wire history stays intact.
+        for edge in (1024, 384, 96):
+            view, count = compact_exchange(latest, result_memory, edge)
+            if count:
+                fixed_bytes = _json_size([*pinned, *view])
+                if minimum_tokens(memory) <= max_tokens:
+                    latest, excerpt_count = view, count
+                    required = minimum_tokens(memory)
+                    break
     parts = {
         'input_budget_tokens': max_tokens,
         'pinned_estimated_tokens': estimate_tokens(pinned),
@@ -118,6 +134,9 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         'tool_schema_estimated_tokens': tool_tokens,
         'initial_exchange_reserve_tokens': reserve,
         'minimum_required_tokens': required,
+        'uncompressed_minimum_tokens': original_required,
+        'recalled_output_excerpts': excerpt_count,
+        'output_tokens_recovered': original_required - required,
     }
     if diagnostics is not None:
         diagnostics.update(parts)
@@ -134,14 +153,19 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
     # remain usable after old exchanges leave the window. Newest entries win;
     # an entry that does not fit the remaining budget is skipped, never fatal.
     shelf: list[dict[str, Any]] = []
-    for entry in reversed(shelf_entries):
-        if not isinstance(entry, dict):
-            continue
-        trial = memory_message([], [entry, *shelf])
+    candidates = [entry for entry in shelf_entries if isinstance(entry, dict)]
+    # The latest exchange is mandatory, so its duplicate reference bytes can
+    # be made available to other guides and exchanges before packing history.
+    priced, _, _ = (_deduplicate_reference_shelf(candidates, latest)
+                    if deduplicate_references and candidates else (candidates, 0, 0))
+    priced_shelf = []
+    for entry, price in reversed(list(zip(candidates, priced))):
+        trial = memory_message([], [price, *priced_shelf])
         if minimum_tokens(trial) > max_tokens:
             continue
         shelf = [entry, *shelf]
-    memory = memory_message([], shelf)
+        priced_shelf = [price, *priced_shelf]
+    memory = memory_message([], priced_shelf)
 
     # Keep at most 1024 estimated tokens of observation metadata. Raw stdout and
     # file content stay in the history/files, never in the pinned checkpoint.
@@ -155,18 +179,20 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
         candidate = [compact, *recent]
         if estimate_tokens(candidate) > 1024:
             break
-        trial = memory_message(candidate, shelf)
+        trial = memory_message(candidate, priced_shelf)
         if minimum_tokens(trial) > max_tokens:
             break
         recent = candidate
         memory = trial
 
     selected = [latest] if latest else []
-    history_bytes = fixed_bytes + _json_size([memory])
+    history_bytes = fixed_bytes
+    memory_bytes = _json_size([memory])
     for group in reversed(groups[:-1]):
-        history_bytes += _json_size(group)
-        if history_bytes // 2 + 1 + tool_tokens > max_tokens:
+        candidate_bytes = history_bytes + _json_size(group)
+        if (candidate_bytes + memory_bytes) // 2 + 1 + tool_tokens > max_tokens:
             break
+        history_bytes = candidate_bytes
         selected.append(group)
     selected.reverse()
     # The mutable state message goes LAST: history is append-only between
@@ -174,15 +200,45 @@ def project_context(messages: list[dict[str, Any]], *, checkpoint: str,
     # with prefix caching skip re-prefilling the whole exchange log each turn.
     history = [*pinned, *(message for exchange in selected for message in exchange)]
     shelf_view, duplicate_count, duplicate_chars = (
-        _deduplicate_reference_shelf(shelf, history) if deduplicate_references else (shelf, 0, 0)
+        _deduplicate_reference_shelf(shelf, history) if deduplicate_references and shelf else (shelf, 0, 0)
     )
     memory = memory_message(recent, shelf_view)
+    # If older native history proved another exact duplicate, spend the
+    # reclaimed bytes on the next *contiguous*, complete exchanges.
+    recovered = 0
+    if duplicate_count:
+        memory_bytes = _json_size([memory])
+        for group in reversed(groups[:len(groups) - len(selected)]):
+            candidate_bytes = history_bytes + _json_size(group)
+            if (candidate_bytes + memory_bytes) // 2 + 1 + tool_tokens > max_tokens:
+                break
+            history_bytes = candidate_bytes
+            recovered += 1
+        if recovered:
+            selected = groups[len(groups) - len(selected) - recovered:len(groups) - len(selected)] + selected
+            history = [*pinned, *(message for exchange in selected for message in exchange)]
+    recall = []
+    if result_memory and len(selected) < len(groups):
+        # A full context should never lose a complete exchange for the index.
+        # Prioritize operations no longer listed in recent observations.
+        visible = {item.get("operation") for item in recent}
+        index = result_index(result_memory)
+        for item in sorted(reversed(index), key=lambda i: i["operation"] in visible):
+            candidate = [item, *recall]
+            if len(candidate) > 12:
+                break
+            trial = memory_message(recent, shelf_view, candidate)
+            if (history_bytes + _json_size([trial])) // 2 + 1 + tool_tokens > max_tokens:
+                break
+            memory, recall = trial, candidate
     projected = [*history, memory]
     if diagnostics is not None:
         diagnostics.update({
             'state_estimated_tokens': estimate_tokens([memory]),
             'request_estimated_tokens': estimate_tokens(projected) + tool_tokens,
             'dropped_exchange_count': len(groups) - len(selected),
+            'retained_exchange_count': len(selected),
+            'indexed_result_count': len(recall),
             'retained_observation_count': len(recent),
             'reference_duplicate_copies_removed': duplicate_count,
             'reference_duplicate_chars_removed': duplicate_chars,

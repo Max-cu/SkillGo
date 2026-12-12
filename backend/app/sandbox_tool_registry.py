@@ -6,6 +6,7 @@ import json
 
 from .artifact_validation import pptx_only
 from .config import settings
+from .result_memory import MAX_PAGE
 from .dependency_policy import INSTALLATION_ERROR, installation_command, python_installs_dependencies
 
 
@@ -30,6 +31,7 @@ BINARY_DOCUMENT_SUFFIXES = frozenset(
 TOOL_NAMES = frozenset(
     {
         "read_skill",
+        "recall_result",
         "request_capability",
         "request_python_dependencies",
         "complete_skill",
@@ -85,6 +87,14 @@ def validate_agent_action(action: dict[str, Any]) -> str | None:
         return f"Unknown sandbox tool: {action_name}"
     if "reason" in action and not isinstance(action.get("reason"), str):
         return "reason must be text"
+    if action_name == "recall_result":
+        if set(action) - {"action", "operation", "offset", "limit", "reason"}:
+            return "recall_result only accepts operation, offset, limit and reason"
+        for key, minimum in (("operation", 1), ("offset", 0), ("limit", 1)):
+            value = action.get(key, None if key == "operation" else minimum)
+            if type(value) is not int or value < minimum or (key == "limit" and value > MAX_PAGE):
+                return f"Invalid recall_result {key}"
+        return None
     if 'delivery' in action:
         from .operation_delivery import DELIVERY_TOOLS
         delivery = action['delivery']
@@ -361,6 +371,24 @@ def normalize_agent_action(action: dict[str, Any]) -> dict[str, Any]:
     if action.get('action') == 'record_validation' and isinstance(action.get('checks'), str):
         normalized['checks'] = [action['checks']]
     return normalized
+
+
+def validate_native_group(actions: list[dict], *, plan_required: bool) -> str | None:
+    """Check all arguments before any side effect. Runtime guards still run in order."""
+    if len(actions) < 2:
+        return None
+    exclusive = {"request_capability", "request_python_dependencies", "run_skill_workflow",
+                 "read_files", "run_commands", "finish", "block"}
+    for index, action in enumerate(actions, 1):
+        name = action.get("action")
+        if name in exclusive or "delivery" in action:
+            return f"Call {index} must be alone in its turn. No calls were executed."
+        if name == "update_plan" and not plan_required:
+            continue
+        error = validate_agent_action(normalize_agent_action(action))
+        if error:
+            return f"Call {index} is invalid. No calls were executed. {error}"
+    return None
 
 
 _validate_agent_action = validate_agent_action

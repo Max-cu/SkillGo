@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Iterable
+from .result_memory import remember_result
 
 
 PLAN_STATUSES = frozenset({"pending", "in_progress", "completed", "skipped"})
@@ -83,6 +84,8 @@ def action_fingerprint(action: dict[str, Any]) -> str:
         normalized["code_sha256"] = hashlib.sha256(
             normalized.pop("code").encode("utf-8")
         ).hexdigest()
+    if normalized.get("action") == "write_file" and isinstance(normalized.get("content"), str):
+        normalized["content_sha256"] = hashlib.sha256(normalized.pop("content").encode("utf-8")).hexdigest()
     return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
@@ -162,6 +165,9 @@ class AgentExecutionState:
     loaded_skills: set[int] = field(default_factory=set)
     completed_skill_indexes: set[int] = field(default_factory=set)
     observations: list[dict[str, Any]] = field(default_factory=list)
+    # Only the bounded index may enter the prompt. Snapshot serialization
+    # includes the actual replies so recall survives a verified handover.
+    result_memory: list[dict[str, Any]] = field(default_factory=list)
     action_counts: dict[str, int] = field(default_factory=dict)
     mutation_epoch: int = 0
     progress_epoch: int = 0
@@ -1018,7 +1024,14 @@ class AgentExecutionState:
         self.action_counts[fingerprint] = self.action_counts.get(fingerprint, 0) + 1
         succeeded = _payload_succeeded(payload)
         if action.get("action") in OBSERVATION_TOOLS and succeeded:
-            self._observation_cache[(self.mutation_epoch, fingerprint)] = deepcopy(payload)
+            # A long read-only inspection can otherwise grow without limit
+            # because the epoch only advances on a workspace change.
+            key = (self.mutation_epoch, fingerprint)
+            if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= 128 * 1024:
+                self._observation_cache.pop(key, None)
+                self._observation_cache[key] = deepcopy(payload)
+                while len(self._observation_cache) > 32:
+                    self._observation_cache.pop(next(iter(self._observation_cache)))
             self.note_stable_observation(action, payload)
         elif action.get("action") in WORKSPACE_MUTATING_TOOLS and isinstance(payload, dict) and ("exit_code" in payload or succeeded or payload.get("execution_started")):
             self.mutation_epoch += 1
@@ -1047,6 +1060,9 @@ class AgentExecutionState:
                 self.progress_epoch += 1
             if succeeded:
                 self._result_signatures[fingerprint] = signature
+        if operation is not None:
+            remember_result(self.result_memory, operation=operation, tool=action.get("action"),
+                            payload=payload, epoch=self.mutation_epoch)
         self.observations.append(
             _compact_observation(
                 action,
@@ -1068,7 +1084,7 @@ class AgentExecutionState:
                     'diagnostic': diagnostic}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
                 previous = self.failed_operations.pop(fingerprint, {})
                 self.failed_operations[fingerprint] = {
-                    'tool': action['action'], 'argv': action.get('argv', [])[:6],
+                    'tool': action['action'], 'argv': [str(arg)[:120] for arg in action.get('argv', [])[:6]],
                     'diagnostic': diagnostic[-640:], 'signature': signature,
                     'repeats': previous.get('repeats', 0) + 1 if previous.get('signature') == signature else 1,
                     'operation': operation or len(self.observations),
@@ -1097,7 +1113,12 @@ class AgentExecutionState:
             "completed_skill_indexes": sorted(self.completed_skill_indexes),
             "skill_evidence": self.skill_evidence,
             "requirements": self.requirements,
-            "recent_observations": self.observations[-10:],
+            "recent_observations": [
+                {k: v for k, v in item.items() if k in {
+                    "tool", "ok", "operation", "mutation_epoch", "path", "cwd",
+                    "exit_code", "error_code", "full_result_path",
+                }} for item in self.observations[-10:]
+            ],
             "reference_shelf": [
                 {"path": path, "sha256": item["sha256"], "bytes": item["bytes"],
                  "chars": item["chars"], "content": item["text"]}
