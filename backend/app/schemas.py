@@ -271,30 +271,25 @@ class WorkflowJobRead(BaseModel):
     selected_skills: list[WorkflowJobSkillRead] = Field(default_factory=list)
 
 
+def _normalize_title(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        raise ValueError("Conversation title cannot be empty")
+    return value
+
+
 class AgentConversationCreate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=160)
 
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip()
-        if not value:
-            raise ValueError("Conversation title cannot be empty")
-        return value
+    normalize_title = field_validator("title")(_normalize_title)
 
 
 class AgentConversationUpdate(BaseModel):
     title: str = Field(min_length=1, max_length=160)
 
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Conversation title cannot be empty")
-        return value
+    normalize_title = field_validator("title")(_normalize_title)
 
 
 class AgentMessageFileRead(BaseModel):
@@ -415,27 +410,13 @@ class ConversationCreate(BaseModel):
     version_id: str
     title: str | None = Field(default=None, min_length=1, max_length=160)
 
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip()
-        if not value:
-            raise ValueError("Conversation title cannot be empty")
-        return value
+    normalize_title = field_validator("title")(_normalize_title)
 
 
 class ConversationUpdate(BaseModel):
     title: str = Field(min_length=1, max_length=160)
 
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Conversation title cannot be empty")
-        return value
+    normalize_title = field_validator("title")(_normalize_title)
 
 
 class ConversationMessageRead(BaseModel):

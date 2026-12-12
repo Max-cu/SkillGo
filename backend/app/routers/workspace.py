@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import get_db
-from ..deps import current_user
+from ..deps import current_user, owned_conversation
 from ..models import Conversation, User, WorkspaceFile
 from ..schemas import Message, WorkspaceArtifactCreate, WorkspaceFileRead
 from ..services import add_audit
@@ -26,18 +26,6 @@ from ..workspace_service import (
 
 
 router = APIRouter(tags=["workspace"])
-
-
-def _owned_conversation(db: Session, conversation_id: str, user: User) -> Conversation:
-    conversation = db.scalar(
-        select(Conversation).where(
-            Conversation.id == conversation_id,
-            Conversation.user_id == user.id,
-        )
-    )
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    return conversation
 
 
 def _owned_file(
@@ -129,7 +117,7 @@ def list_workspace_files(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> list[WorkspaceFileRead]:
-    _owned_conversation(db, conversation_id, user)
+    owned_conversation(db, conversation_id, user)
     files = db.scalars(
         select(WorkspaceFile)
         .where(
@@ -152,7 +140,7 @@ async def upload_workspace_file(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> WorkspaceFileRead:
-    conversation = _owned_conversation(db, conversation_id, user)
+    conversation = owned_conversation(db, conversation_id, user)
     if conversation.is_running:
         raise HTTPException(status_code=409, detail="Cannot change files while the conversation is running")
     _check_file_capacity(db, conversation.id)
@@ -199,7 +187,7 @@ def create_text_artifact(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> WorkspaceFileRead:
-    conversation = _owned_conversation(db, conversation_id, user)
+    conversation = owned_conversation(db, conversation_id, user)
     if conversation.is_running:
         raise HTTPException(status_code=409, detail="Cannot create artifacts while the conversation is running")
     _check_file_capacity(db, conversation.id)
@@ -263,7 +251,7 @@ def delete_workspace_file(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> Message:
-    conversation = _owned_conversation(db, conversation_id, user)
+    conversation = owned_conversation(db, conversation_id, user)
     if conversation.is_running:
         raise HTTPException(status_code=409, detail="Cannot change files while the conversation is running")
     file = _owned_file(db, conversation_id, file_id, user)

@@ -24,7 +24,7 @@ from ..config import settings
 from ..attachment_requests import MAX_REQUEST_ATTACHMENTS, parse_existing_file_ids
 from ..conversation_service import can_run_version
 from ..database import get_db
-from ..deps import current_user
+from ..deps import active_endpoint, current_user
 from ..execution_runtime import ensure_job_run, fail_run
 from ..model_gateway import ModelGatewayError, OpenAICompatibleGateway, get_model_gateway
 from ..models import AgentConversation, AgentMessage, AgentMessageFile, Artifact, Endpoint, JobInputFile, JobStatus, JobStep, JobStepStatus, Skill, SkillVersion, User, VersionStatus, WorkflowEndpointRequest, WorkflowJob, WorkflowJobModel, WorkflowJobPrompt, WorkflowJobSkill, utcnow
@@ -32,7 +32,6 @@ from ..models import WorkflowJobMemory, RunStatus, JobEvent
 from pydantic import BaseModel, Field
 from ..runtime_profile import version_runtime_profile
 from ..schemas import ArtifactRead, Message, WorkflowJobRead, WorkflowJobPage, WorkflowJobProgress
-from ..security import verify_endpoint_key
 from ..read_options import JOB_READ
 from ..services import add_audit, resolve_endpoint_version
 from ..storage import storage
@@ -570,19 +569,6 @@ def _prepare_file_job(
     return job, extracted_text, profile
 
 
-def _active_endpoint(db: Session, endpoint_slug: str, endpoint_key: str | None) -> Endpoint:
-    endpoint = db.scalar(
-        select(Endpoint).where(
-            Endpoint.slug == endpoint_slug, Endpoint.is_active.is_(True), Endpoint.deleted_at.is_(None),
-        )
-    )
-    if endpoint is None:
-        raise HTTPException(status_code=404, detail="Endpoint not found")
-    if not endpoint_key or not verify_endpoint_key(endpoint_key, endpoint.api_key_hash):
-        raise HTTPException(status_code=401, detail="Invalid endpoint key")
-    return endpoint
-
-
 def _endpoint_job(db: Session, endpoint: Endpoint, job_id: str) -> WorkflowJob:
     binding = db.scalar(
         select(WorkflowEndpointRequest).where(
@@ -1103,7 +1089,7 @@ async def invoke_workflow_endpoint(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     db: Session = Depends(get_db),
 ) -> WorkflowJobRead:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     profile = version_runtime_profile(endpoint.skill_version)
     if profile.get("execution_mode") != "sandbox_required":
         raise HTTPException(
@@ -1234,7 +1220,7 @@ def get_workflow_endpoint_job(
     endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
     db: Session = Depends(get_db),
 ) -> WorkflowJobRead:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     return _job_read(_endpoint_job(db, endpoint, job_id))
 
 
@@ -1248,7 +1234,7 @@ def cancel_workflow_endpoint_job(
     endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
     db: Session = Depends(get_db),
 ) -> Message:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     job = _endpoint_job(db, endpoint, job_id)
     return _cancel_job(
         db,
@@ -1268,7 +1254,7 @@ def list_workflow_endpoint_artifacts(
     endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
     db: Session = Depends(get_db),
 ) -> list[ArtifactRead]:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     job = _endpoint_job(db, endpoint, job_id)
     return [ArtifactRead.model_validate(item) for item in job.artifacts]
 
@@ -1281,7 +1267,7 @@ def download_workflow_endpoint_artifact(
     endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
     db: Session = Depends(get_db),
 ) -> Response:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     job = _endpoint_job(db, endpoint, job_id)
     return _artifact_download(
         db,
