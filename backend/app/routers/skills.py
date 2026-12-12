@@ -17,7 +17,12 @@ from ..schemas import Message, SkillCreate, SkillDetail, SkillPackageAnalysis, S
 from ..services import add_audit, get_skill_or_none, latest_version, skill_read
 from ..skill_analysis import analyze_package
 from ..skill_package import PackageValidationError, validate_skill_package
-from ..environment_preparation import bind_version_environment, require_ready_version
+from ..environment_preparation import (
+    analyze_version_environment,
+    bind_version_environment,
+    enqueue_environment,
+    require_ready_version,
+)
 from ..runtime_profile import detect_runtime_profile
 from ..storage import storage
 
@@ -515,22 +520,22 @@ def download_version(
 @router.post("/skills/{skill_id}/versions/{version_id}/environment/retry", response_model=VersionRead)
 def retry_environment(skill_id: str, version_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     skill = get_skill_or_none(db, skill_id)
-    version = db.get(SkillVersion, version_id)
+    version = db.scalar(select(SkillVersion).where(SkillVersion.id == version_id).with_for_update())
     if skill is None or not _can_manage(skill, user) or version is None or version.skill_id != skill.id:
         raise HTTPException(status_code=404, detail="Version not found")
-    env = bind_version_environment(db, version)
-    if env is not None and env.status == 'failed':
-        from ..environment_preparation import environment_spec, enqueue_environment
+    binding = version.environment_binding
+    if binding is None:
+        bind_version_environment(db, version, package=storage.read(version.package_path))
+    elif binding.environment.status == 'failed':
         from ..environment_cleanup import request_environment_cleanup
-        try:
-            spec = environment_spec(env.spec['capabilities'],
-                                    python_requirements=env.spec.get('python_requirements'),
-                                    python_imports=env.spec.get('python_imports'))
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        env = binding.environment
+        analysis, spec, error = analyze_version_environment(version, storage.read(version.package_path))
+        if error is not None:
+            raise HTTPException(status_code=409, detail=error)
         replacement = enqueue_environment(db, spec)
+        binding.analysis = analysis
         if replacement.digest != env.digest:
-            version.environment_binding.environment = replacement
+            binding.environment = replacement
             request_environment_cleanup(db, [env.digest])
         env = replacement
         from sqlalchemy import update

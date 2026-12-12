@@ -689,6 +689,9 @@ export function ManageSkillPage() {
               {version.environment_preparation.message && ` · ${version.environment_preparation.message}`}
               {Boolean(version.environment_preparation.analysis?.declared_capabilities?.length) && <><br />明确声明：{version.environment_preparation.analysis?.declared_capabilities?.join('、')}</>}
               {Boolean(version.environment_preparation.analysis?.inferred_capabilities?.length) && <><br />平台识别：{version.environment_preparation.analysis?.inferred_capabilities?.join('、')}</>}
+              {version.environment_preparation.python_packages?.length
+                ? <><br />已安装 Python 包：{version.environment_preparation.python_packages.map(({ name, version }) => `${name} ${version}`).join('、')}</>
+                : Boolean(version.environment_preparation.analysis?.python_requirements?.length) && <><br />本版本 Python 依赖：{version.environment_preparation.analysis?.python_requirements?.join('、')}</>}
               {Boolean(version.environment_preparation.analysis?.unresolved_imports?.length) && <><br />待确认模块：{version.environment_preparation.analysis?.unresolved_imports?.join('、')}（未自动安装，可能是本地模块或暂未支持的依赖）</>}
               {Boolean(version.environment_preparation.analysis?.unsupported_capabilities?.length) && <><br />暂不支持：{version.environment_preparation.analysis?.unsupported_capabilities?.join('、')}</>}
               {version.environment_preparation.status === "failed" && <button type="button" className="button secondary compact" onClick={() => void retryEnvironment(version)}>重试准备</button>}

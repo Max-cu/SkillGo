@@ -13,7 +13,18 @@ from .skill_metadata import parse_skill_frontmatter
 # Import/distribution spelling corrections, not an installation allowlist.
 IMPORT_PACKAGES = {'cv2':'opencv-python-headless','skimage':'scikit-image','sklearn':'scikit-learn',
  'PIL':'Pillow','fitz':'PyMuPDF','pymupdf':'PyMuPDF','docx':'python-docx','pptx':'python-pptx',
- 'yaml':'PyYAML','bs4':'beautifulsoup4','dateutil':'python-dateutil','barcode':'python-barcode'}
+ 'yaml':'PyYAML','bs4':'beautifulsoup4','dateutil':'python-dateutil','barcode':'python-barcode',
+ 'pytds':'python-tds'}
+SOURCE_IMPORT_PACKAGES = {
+    **IMPORT_PACKAGES,
+    'lxml': 'lxml', 'numpy': 'numpy', 'requests': 'requests', 'scipy': 'scipy',
+    'xlrd': 'xlrd', 'xlsxwriter': 'XlsxWriter',
+}
+LINUX_MARKERS = {
+    'sys_platform': 'linux', 'os_name': 'posix', 'platform_system': 'Linux',
+    'platform_machine': 'x86_64',
+}
+SOURCE_EXCLUDED_DIRS = {'__macosx', '__pycache__', '.git', '.venv', '.tox', 'venv', 'test', 'tests'}
 
 
 def normalize_requirements(values):
@@ -38,7 +49,57 @@ def normalize_imports(values):
     return sorted(set(values))
 
 
-def analyze_python_dependencies(skill_md, manifest, package=None):
+def packaged_python_imports(package):
+    """Collect import evidence from bounded source files without executing Skill code."""
+    evidence = {}
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        paths = [(PurePosixPath(info.filename), info) for info in archive.infolist() if not info.is_dir()]
+        local_modules = {path.stem for path, _ in paths if path.suffix == '.py'}
+        local_modules.update(part for path, _ in paths if path.suffix == '.py' for part in path.parts[:-1])
+        remaining = 1024 * 1024
+        for path, info in paths:
+            if (path.suffix != '.py' or info.file_size > min(256 * 1024, remaining)
+                    or any(part.lower() in SOURCE_EXCLUDED_DIRS for part in path.parts[:-1])
+                    or path.name in {'conftest.py', 'setup.py'} or path.name.startswith('test_')):
+                continue
+            remaining -= info.file_size
+            try:
+                tree = ast.parse(archive.read(info))
+            except (SyntaxError, UnicodeError, ValueError, RecursionError):
+                continue
+            for node in ast.walk(tree):
+                names = ([item.name for item in node.names] if isinstance(node, ast.Import)
+                         else [node.module] if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
+                         else [])
+                for name in names:
+                    module = name.split('.')[0]
+                    if module not in local_modules and module not in sys.stdlib_module_names:
+                        evidence.setdefault(module, {'module': module, 'file': path.as_posix(), 'line': node.lineno})
+    return evidence
+
+
+def _linux_requirements(values):
+    """Apply portable OS selectors before generating the immutable Linux lock input."""
+    selected = []
+    for value in values:
+        if ';' not in value:
+            selected.append(value)
+            continue
+        requirement, _, _ = value.partition(';')
+        normalize_requirements([requirement.strip()])
+        try:
+            marker = Requirement(value).marker
+        except InvalidRequirement as exc:
+            raise ValueError('Invalid Python dependency in requirements.txt: ' + value[:80]) from exc
+        variables = set(re.findall(r'\b[a-zA-Z_][a-zA-Z_0-9]*\b', re.sub(r'"[^"\n]*"', '', str(marker))))
+        if variables - LINUX_MARKERS.keys() - {'and', 'or', 'in', 'not'}:
+            raise ValueError('requirements.txt supports OS and architecture markers only: ' + value[:80])
+        if marker.evaluate(environment=LINUX_MARKERS):
+            selected.append(requirement.strip())
+    return normalize_requirements(selected)
+
+
+def analyze_python_dependencies(skill_md, manifest, package=None, *, source_imports=None, provided_imports=()):
     requirements=[]; imports=set(); evidence=[]; requirements_file_requested=False
     front=parse_skill_frontmatter(skill_md)
     spec=manifest.get('spec',{})
@@ -104,26 +165,45 @@ def analyze_python_dependencies(skill_md, manifest, package=None):
     if package:
         requirements_file_found=False
         with zipfile.ZipFile(io.BytesIO(package)) as z:
-            roots={str(PurePosixPath(i.filename).parent) for i in z.infolist() if PurePosixPath(i.filename).name=='SKILL.md'}
+            roots={str(PurePosixPath(i.filename).parent) for i in z.infolist() if PurePosixPath(i.filename).name.casefold()=='skill.md'}
             for i in z.infolist():
                 if PurePosixPath(i.filename).name=='requirements.txt' and str(PurePosixPath(i.filename).parent) in roots:
                     requirements_file_found=True
                     if i.file_size>32768: raise ValueError('requirements.txt exceeds 32 KiB')
                     values=[s.split('#',1)[0].strip() for s in z.read(i).decode('utf-8-sig').splitlines()]
                     values=[s for s in values if s]
-                    requirements.extend(normalize_requirements(values))
-                    evidence.extend({'requirement':v,'source':'requirements.txt'} for v in values)
+                    if len(values) > 64 or any(len(value) > 200 for value in values):
+                        raise ValueError('requirements.txt must contain at most 64 package requirements of up to 200 characters')
+                    selected = _linux_requirements(values)
+                    requirements.extend(selected)
+                    evidence.extend({'requirement':v,'source':'requirements.txt'} for v in selected)
         if requirements_file_requested and not requirements_file_found:
             raise ValueError('requirements.txt referenced by pip install is missing beside SKILL.md')
     imports-=sys.stdlib_module_names
     declared_names={canonicalize_name(Requirement(r).name) for r in requirements}
+    source_imports = packaged_python_imports(package) if source_imports is None and package else source_imports or {}
+    unresolved = []
+    for module, location in sorted(source_imports.items()):
+        if module in provided_imports or module in imports:
+            continue
+        name = SOURCE_IMPORT_PACKAGES.get(module)
+        if name is None and canonicalize_name(module) not in declared_names:
+            unresolved.append(module)
+            evidence.append({'source': 'unresolved_source_import', **location})
+            continue
+        imports.add(module)
+        if name and canonicalize_name(name) not in declared_names:
+            requirements.append(name)
+            declared_names.add(canonicalize_name(name))
+            evidence.append({'requirement': name, 'source': 'source_import', **location})
     for module in sorted(imports):
         name=IMPORT_PACKAGES.get(module,module)
         if canonicalize_name(name) not in declared_names:
             requirements.append(name)
             evidence.append({'requirement':name,'source':'import_inference','module':module})
     return {'python_requirements':normalize_requirements(requirements), 'python_imports':normalize_imports(sorted(imports)),
-            'python_evidence':evidence, 'limitations':'Import names can differ from distribution names; unresolved or incompatible dependencies fail visibly and can be corrected.'}
+            'python_evidence':evidence, 'unresolved_imports':unresolved[:32],
+            'limitations':'Static imports can identify known packages. Declare dependencies with unfamiliar import names or dynamic loading explicitly.'}
 
 
 def requirements_satisfied(requirements, inventory):

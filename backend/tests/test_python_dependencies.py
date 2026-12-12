@@ -69,6 +69,40 @@ def test_imports_reject_non_identifiers(bad):
 
 # ---------- analyze_python_dependencies ----------
 
+def test_packaged_imports_exclude_local_modules_and_keep_unresolved_evidence():
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, 'w') as z:
+        z.writestr('skill.md', '')
+        z.writestr('scripts/run.py', 'import os, helpers, pytds, unknown_module\nraise RuntimeError()')
+        z.writestr('scripts/helpers.py', 'from lxml import etree')
+        z.writestr('tests/test_extra.py', 'import scipy')
+        z.writestr('requirements.txt', 'python-tds>=1.0\n')
+    result = analyze_python_dependencies('', {}, out.getvalue())
+    assert result['python_requirements'] == ['lxml', 'python-tds>=1.0']
+    assert result['python_imports'] == ['lxml', 'pytds']
+    assert result['unresolved_imports'] == ['unknown_module']
+    assert {'source': 'unresolved_source_import', 'module': 'unknown_module',
+            'file': 'scripts/run.py', 'line': 1} in result['python_evidence']
+
+
+def test_packaged_requirements_resolve_os_markers_for_the_target_not_the_host():
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, 'w') as z:
+        z.writestr('SKILL.md', '')
+        z.writestr('requirements.txt', 'pywin32; os_name == "nt"\n'
+                   'scipy; sys_platform == "linux" and platform_machine == "x86_64"')
+    assert analyze_python_dependencies('', {}, out.getvalue())['python_requirements'] == ['scipy']
+
+
+def test_packaged_requirements_reject_unsupported_markers():
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, 'w') as z:
+        z.writestr('SKILL.md', '')
+        z.writestr('requirements.txt', 'scipy; python_version >= "3.11"')
+    with pytest.raises(ValueError, match='OS and architecture'):
+        analyze_python_dependencies('', {}, out.getvalue())
+
+
 def test_analysis_declarations_import_inference_and_stdlib_exclusion():
     skill_md = (
         '---\n'

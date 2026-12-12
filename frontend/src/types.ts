@@ -39,10 +39,14 @@ export interface SkillVersion {
   runtime_status: "available" | "awaiting_platform_tools" | "awaiting_sandbox" | string;
   runtime_runnable: boolean;
   runtime_block_reason: string | null;
-  environment_preparation?: { status: string; capabilities: string[]; message?: string | null; digest?: string; analysis?: {
-    declared_capabilities?: string[]; inferred_capabilities?: string[];
-    unresolved_imports?: string[]; unsupported_capabilities?: string[]; warnings?: string[];
-  } };
+  environment_preparation?: {
+    status: string; capabilities: string[]; message?: string | null; digest?: string;
+    python_packages?: { name: string; version: string }[];
+    analysis?: {
+      declared_capabilities?: string[]; inferred_capabilities?: string[]; python_requirements?: string[];
+      unresolved_imports?: string[]; unsupported_capabilities?: string[]; warnings?: string[];
+    };
+  };
   runtime_requirements: {
     runtimes?: string[];
     scripts?: string[];
