@@ -19,7 +19,7 @@ def measure(revision):
         subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), revision, "backend"],
                        check=True, cwd=ROOT)
         shutil.unpack_archive(archive, directory)
-        for fixture in [SCRIPT, "backend/tests/test_single_skill_runtime.py"]:
+        for fixture in [SCRIPT, "backend/tests/single_skill_fixture.py"]:
             shutil.copyfile(ROOT / fixture, directory / fixture)
         subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", SCRIPT], cwd=directory, check=True)
         return {f.stem: json.loads(f.read_text(encoding="utf8")) for f in sorted(directory.glob("*-*.json"))}

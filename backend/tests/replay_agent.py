@@ -12,7 +12,7 @@ from app.models import WorkflowJob
 from app.sandbox_agent_loop import _run_agent_loop
 from app.sandbox_runtime import SandboxCommandResult, SandboxRuntimeError
 from test_orchestration import MemorySandbox
-from test_single_skill_runtime import prepared_run
+from single_skill_fixture import prepared_run
 from test_workflow_jobs import create_version, sandbox_skill_zip
 
 
