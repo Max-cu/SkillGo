@@ -353,11 +353,20 @@ def test_model_adapter_reserves_output_budget_and_selects_parameter_names():
     assert request_options(connection) == {'reasoning_effort': 'high', 'max_completion_tokens': 16000}
 
 
-@pytest.mark.parametrize('tool_limit', [0, 480])
-def test_agent_loop_executes_platform_verifier_before_finish(client, user_headers, fake_model_gateway, monkeypatch, tool_limit):
+@pytest.mark.parametrize('turn_limit,tool_limit,expected_error', [
+    (0, 0, None),
+    (6, 480, None),
+    (1, 0, 'SANDBOX_AGENT_TURN_LIMIT'),
+    (0, 1, 'SANDBOX_AGENT_TOOL_LIMIT'),
+])
+def test_agent_loop_executes_platform_verifier_before_finish(
+    client, user_headers, fake_model_gateway, monkeypatch, turn_limit, tool_limit, expected_error,
+):
     from dataclasses import replace
     from app import sandbox_agent_loop
-    monkeypatch.setattr(sandbox_agent_loop, 'settings', replace(sandbox_agent_loop.settings, sandbox_max_agent_tool_calls=tool_limit))
+    monkeypatch.setattr(sandbox_agent_loop, 'settings', replace(
+        sandbox_agent_loop.settings, sandbox_max_agent_turns=turn_limit, sandbox_max_agent_tool_calls=tool_limit,
+    ))
     from app.database import SessionLocal
     from app.models import WorkflowJob
     from app.sandbox_agent_loop import _run_agent_loop
@@ -394,7 +403,14 @@ def test_agent_loop_executes_platform_verifier_before_finish(client, user_header
     with SessionLocal() as db:
         job = db.get(WorkflowJob, created['id'])
         contexts = [{'name': 'Test', 'version': '1', 'root': '/workspace/skill', 'skill_md': '# Answer', 'runtime_requirements': {}}]
-        result = asyncio.run(_run_agent_loop(db, job, MemorySandbox(), skill_contexts=contexts, gateway=ScriptedGateway(), job_cancelled=lambda: False))
+        loop = _run_agent_loop(db, job, MemorySandbox(), skill_contexts=contexts,
+                               gateway=ScriptedGateway(), job_cancelled=lambda: False)
+        if expected_error:
+            with pytest.raises(SandboxRuntimeError) as error:
+                asyncio.run(loop)
+            assert error.value.code == expected_error
+            return
+        result = asyncio.run(loop)
         assert result[1] == ['/workspace/output/result.txt']
         assert result[2] == 6
         assert job.execution_plan['tracking_mode'] == 'outline'
