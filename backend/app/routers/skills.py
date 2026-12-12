@@ -12,6 +12,7 @@ from ..config import settings
 from ..database import get_db
 from ..deps import current_user
 from ..model_gateway import OpenAICompatibleGateway, get_model_gateway
+from ..read_options import SKILL_DETAIL, SKILL_LIST
 from ..models import AgentMessage, AgentRun, AgentRunEvent, Artifact, Conversation, ConversationMessage, Endpoint, Favorite, JobEvent, JobInputFile, JobStep, Role, Run, Skill, SkillVersion, User, VersionStatus, Visibility, WorkflowEndpointRequest, WorkflowJob, WorkflowJobModel, WorkflowJobPrompt, WorkflowJobSkill, WorkspaceFile
 from ..schemas import Message, SkillCreate, SkillDetail, SkillPackageAnalysis, SkillRead, SkillVisibilityUpdate, VersionRead
 from ..services import add_audit, get_skill_or_none, latest_version, skill_read
@@ -53,7 +54,8 @@ def community_skills(
     db: Session = Depends(get_db),
 ) -> list[SkillRead]:
     skills = db.scalars(
-        select(Skill).where(Skill.visibility == Visibility.PUBLIC).order_by(Skill.updated_at.desc())
+        select(Skill).options(*SKILL_LIST)
+        .where(Skill.visibility == Visibility.PUBLIC).order_by(Skill.updated_at.desc())
     ).all()
     result = []
     for skill in skills:
@@ -72,7 +74,8 @@ def community_skills(
 @router.get("/community/skills/{slug}", response_model=SkillDetail)
 def community_skill(slug: str, db: Session = Depends(get_db)) -> SkillDetail:
     skill = db.scalar(
-        select(Skill).where(Skill.slug == slug, Skill.visibility == Visibility.PUBLIC)
+        select(Skill).options(*SKILL_DETAIL)
+        .where(Skill.slug == slug, Skill.visibility == Visibility.PUBLIC)
     )
     if skill is None:
         raise HTTPException(status_code=404, detail="Skill not found")
@@ -87,7 +90,8 @@ def my_skills(
     user: User = Depends(current_user), db: Session = Depends(get_db)
 ) -> list[SkillRead]:
     skills = db.scalars(
-        select(Skill).where(Skill.owner_id == user.id).order_by(Skill.updated_at.desc())
+        select(Skill).options(*SKILL_LIST)
+        .where(Skill.owner_id == user.id).order_by(Skill.updated_at.desc())
     ).all()
     return [skill_read(item) for item in skills]
 
@@ -164,17 +168,17 @@ def get_owned_skill(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> SkillDetail:
-    skill = get_skill_or_none(db, skill_id)
+    statement = select(Skill).where(Skill.id == skill_id).options(*SKILL_DETAIL)
+    if user.role not in (Role.ADMIN, Role.SUPER_ADMIN):
+        statement = statement.where((Skill.owner_id == user.id) | (Skill.visibility == Visibility.PUBLIC))
+    skill = db.scalar(statement)
     if skill is None:
         raise HTTPException(status_code=404, detail="Skill not found")
-    if _can_manage(skill, user):
-        versions = skill.versions
-    elif skill.visibility == Visibility.PUBLIC:
-        versions = [item for item in skill.versions if item.status == VersionStatus.PUBLISHED]
+    versions = skill.versions
+    if not _can_manage(skill, user):
+        versions = [item for item in versions if item.status == VersionStatus.PUBLISHED]
         if not versions:
             raise HTTPException(status_code=404, detail="Skill not found")
-    else:
-        raise HTTPException(status_code=404, detail="Skill not found")
     return SkillDetail(**skill_read(skill).model_dump(), versions=versions)
 
 

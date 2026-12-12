@@ -1,47 +1,23 @@
+import { workflowStatusLabels } from "./jobProgress";
+import { useLoad } from "./useLoad";
+import { AgentInsights } from "./AgentInsights";
+import { applyProgress, useJobProgress, liveStatuses as activeStatuses } from "./useJobProgress";
 import { ExecutionPlanCard, RunDisclosure } from "./ExecutionPlanCard";
 import { WorkflowQuestion } from "./WorkflowQuestion";
 import { AlertTriangle, ArrowDown, ArrowRight, Check, ChevronDown, ChevronRight, Download, FileCheck2, FileText, FolderClock, MessageSquareText, Minus, Paperclip, PencilLine, Plus, RotateCw, Trash2, Workflow, X, Zap } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useGSAP } from "@gsap/react";
 import { gsap } from "gsap";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { api, apiBlob, apiNdjson, apiNdjsonUpload, apiUpload } from "./api";
 import { useAuth } from "./auth";
 import { SkillPromptEditor, type SkillPromptEditorHandle } from "./SkillPromptEditor";
 import { Link } from "./router";
-import type { AgentMessageFile, AgentWorkspaceConversation, AgentWorkspaceConversationDetail, AvailableModels, Skill, SkillVersion, WorkflowArtifact, WorkflowJob, WorkflowJobEvent, WorkflowJobStatus, WorkflowMessagePart } from "./types";
+import type { AgentMessageFile, AgentWorkspaceConversation, AgentWorkspaceConversationDetail, AvailableModels, Skill, SkillVersion, WorkflowArtifact, WorkflowJob, WorkflowJobEvent, WorkflowMessagePart } from "./types";
 
 gsap.registerPlugin(useGSAP);
 
-function useLoad<T>(path: string, initial: T) {
-  const [data, setData] = useState<T>(initial);
-  useEffect(() => {
-    const controller = new AbortController();
-    api<T>(path, { signal: controller.signal })
-      .then((value) => { if (!controller.signal.aborted) setData(value); }).catch(() => undefined);
-    return () => controller.abort();
-  }, [path]);
-  return data;
-}
-
-const activeStatuses = new Set<WorkflowJobStatus>(["created", "preparing", "queued", "running", "producing_artifacts", "verifying"]);
 const MAX_REQUEST_ATTACHMENTS = 30;
-
-const workflowStatusLabels: Record<WorkflowJobStatus, string> = {
-  created: "已创建",
-  preparing: "准备中",
-  queued: "排队中",
-  running: "执行中",
-  waiting_user: "等待补充信息",
-  producing_artifacts: "生成产物",
-  verifying: "校验产物",
-  blocked: "等待运行环境",
-  succeeded: "已完成",
-  failed: "执行失败",
-  cancelled: "已取消",
-};
 
 function greeting(hour = new Date().getHours()) {
   if (hour < 5) return "夜深了";
@@ -131,13 +107,30 @@ function StructuredPrompt({ parts, fallback }: { parts?: WorkflowMessagePart[]; 
     : <span className="agent-message-skill" key={`${part.skill_id}-${index}`}><Zap />{part.skill_name}</span>)}</>;
 }
 
-function MarkdownContent({ children, className }: { children: string; className: string }) {
-  return <div className={`${className} agent-markdown`}><ReactMarkdown
-    remarkPlugins={[remarkGfm]}
-    components={{
-      a: ({ children: linkChildren, ...props }) => <a {...props} target="_blank" rel="noreferrer noopener">{linkChildren}</a>,
-    }}
-  >{children}</ReactMarkdown></div>;
+type ReplyRenderer = ComponentType<{ children: string; className: string }>;
+
+function PendingReply({ className }: { className: string }) {
+  return <div className={className} aria-busy="true">正在加载回复…</div>;
+}
+
+function PlainReply({ className, children }: { className: string; children: string }) {
+  return <div className={className}>{children}</div>;
+}
+
+// Fetch once alongside the first conversation request. A failed asset request
+// should still leave replies readable and the editor usable.
+function useReplyRenderer(enabled: boolean): ReplyRenderer {
+  const [renderer, setRenderer] = useState<ReplyRenderer>(() => PendingReply);
+  useEffect(() => {
+    if (!enabled || renderer !== PendingReply) return;
+    let current = true;
+    import("./MarkdownContent").then(
+      module => { if (current) setRenderer(() => module.default); },
+      () => { if (current) setRenderer(() => PlainReply); },
+    );
+    return () => { current = false; };
+  }, [enabled, renderer]);
+  return renderer;
 }
 
 function TraceEvent({ event, forceComplete = false }: { event: WorkflowJobEvent; forceComplete?: boolean }) {
@@ -146,18 +139,18 @@ function TraceEvent({ event, forceComplete = false }: { event: WorkflowJobEvent;
   const diagnostic = typeof event.data?.diagnostic === "string" ? event.data.diagnostic : "";
   const path = typeof event.data?.path === "string" ? event.data.path : "";
   const bytes = typeof event.data?.bytes === "number" ? event.data.bytes : 0;
-  const summary = typeof event.data?.summary === "string" ? event.data.summary : "";
+  const planned = Number(event.data?.planned_operations) || 0;
   const isReasoning = event.event_type === "reasoning";
   const turn = Number(event.data?.turn) || 0;
   const running = !forceComplete && (event.status === "running" || event.status === "queued");
   const failed = event.status === "failed";
-  const stopped = forceComplete && ["running", "queued", "waiting_user"].includes(event.status);
+  const stopped = event.status === "skipped" || (forceComplete && ["running", "queued", "waiting_user"].includes(event.status));
   const shortPath = path.split("/").filter(Boolean).slice(-2).join("/");
 
   if (isReasoning && !failed) {
     return <div className="agent-trace-event thinking" title={turn > 0 ? `第 ${turn} 轮` : undefined}>
       <span className="agent-trace-node agent-trace-node-dot" aria-hidden="true" />
-      <span className="agent-trace-copy"><span className="agent-trace-thinking-text">{summary || event.detail || "正在分析"}</span></span>
+      <span className="agent-trace-copy"><span className="agent-trace-thinking-text">{running ? "正在分析" : planned ? "已规划 " + planned + " 次调用" : event.title}</span></span>
       {duration && <time>{duration}</time>}
     </div>;
   }
@@ -175,17 +168,24 @@ function TraceEvent({ event, forceComplete = false }: { event: WorkflowJobEvent;
 
 }
 
-function WorkflowReply({ job, onDownload, onRetry, onEdit, onAnswered }: { onAnswered: (job: WorkflowJob) => void; job: WorkflowJob; onDownload: (job: WorkflowJob, artifact: WorkflowArtifact) => void; onRetry: (job: WorkflowJob) => void; onEdit: (job: WorkflowJob) => void }) {
+function WorkflowReply({ job, onDownload, onRetry, onEdit, onAnswered, MarkdownContent }: {
+  job: WorkflowJob;
+  onDownload: (job: WorkflowJob, artifact: WorkflowArtifact) => void;
+  onRetry: (job: WorkflowJob) => void;
+  onEdit: (job: WorkflowJob) => void;
+  onAnswered: (job: WorkflowJob) => void;
+  MarkdownContent: ReplyRenderer;
+}) {
   const running = activeStatuses.has(job.status);
   const now = useLiveNow(running);
   const needsAttention = ["failed", "blocked", "cancelled", "waiting_user"].includes(job.status);
   const finalEvent = [...job.events].reverse().find((item) => item.event_type === "result");
   const toolEvents = job.events.filter((item) => item.event_type === "tool");
   const failedTools = toolEvents.filter((item) => item.status === "failed");
-  const latestTurn = Math.max(0, ...job.events.map((item) => typeof item.data?.turn === "number" ? item.data.turn : 0));
+  const latestTurn = job.events.reduce((turn, item) => Math.max(turn, Number(item.data?.turn) || 0), 0);
   const totalDuration = elapsedBetween(job.started_at || job.created_at, job.finished_at, now);
   const visibleEvents = job.events.filter((item) => !["artifact", "result", "error"].includes(item.event_type));
-  const actionEvents = visibleEvents.filter((item) => item.event_type !== "reasoning" || item.status === "failed" || typeof item.data?.summary === "string" || item.status === "running");
+  const actionEvents = visibleEvents.filter((item) => item.event_type !== "reasoning" || item.status === "failed" || Number(item.data?.planned_operations) > 0 || item.status === "running");
   const latestEvent = [...job.events].reverse().find((item) => !["result", "artifact"].includes(item.event_type));
   const stageRows = job.steps.filter((step) => step.started_at).map((step) => ({
     ...step,
@@ -204,6 +204,7 @@ function WorkflowReply({ job, onDownload, onRetry, onEdit, onAnswered }: { onAns
 
     <WorkflowQuestion job={job} onAnswered={onAnswered} />
     {job.execution_plan && <ExecutionPlanCard key={job.id} plan={job.execution_plan} status={job.status} />}
+    <AgentInsights events={job.events} />
     <RunDisclosure className="agent-run-trace agent-trace-process agent-trace-flow" defaultOpen={needsAttention}
       heading={<><strong>执行过程</strong><small>{actionEvents.length} 项操作</small></>}>
       {actionEvents.map(event => <TraceEvent event={event} forceComplete={!running} key={event.id} />)}
@@ -261,9 +262,9 @@ function AttachmentProgressView({ progress }: { progress: AttachmentProgress }) 
 
 export function DashboardPage() {
   const { user } = useAuth();
-  const ownedSkills = useLoad<Skill[]>("/skills/mine", []);
-  const communitySkills = useLoad<Skill[]>("/community/skills", []);
-  const availableModels = useLoad<AvailableModels>("/models/available", { configured: false, models: [], default_model: null, vision_configured: false, default_vision_model: null, ocr_configured: false, default_ocr_model: null });
+  const { data: ownedSkills } = useLoad<Skill[]>("/skills/mine", []);
+  const { data: communitySkills } = useLoad<Skill[]>("/community/skills", []);
+  const { data: availableModels } = useLoad<AvailableModels>("/models/available", { configured: false, models: [], default_model: null, vision_configured: false, default_vision_model: null, ocr_configured: false, default_ocr_model: null });
   const [conversations, setConversations] = useState<AgentWorkspaceConversation[]>([]);
   const [activeConversation, setActiveConversation] = useState<AgentWorkspaceConversationDetail | null>(null);
   const [messageParts, setMessageParts] = useState<WorkflowMessagePart[]>([]);
@@ -285,6 +286,7 @@ export function DashboardPage() {
   const [attachmentProgress, setAttachmentProgress] = useState<AttachmentProgress | null>(null);
   const [streamingTurn, setStreamingTurn] = useState<StreamingTurn | null>(null);
   const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null);
+  const MarkdownContent = useReplyRenderer(Boolean(loadingConversationId || activeConversation || launching));
   const [launchError, setLaunchError] = useState("");
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
   const formRef = useRef<HTMLFormElement | null>(null);
@@ -321,12 +323,17 @@ export function DashboardPage() {
   const selectedSkillIds = messageParts
     .filter((part): part is Extract<WorkflowMessagePart, { type: "skill_ref" }> => part.type === "skill_ref")
     .map((part) => part.skill_id);
-  const runningJobIds = (activeConversation?.messages || [])
-    .map((message) => message.job)
-    .filter((job): job is WorkflowJob => Boolean(job) && activeStatuses.has(job!.status))
-    .map((job) => job.id);
-  const pollingKey = runningJobIds.join(",");
-  const conversationBusy = runningJobIds.length > 0;
+  const runningJobs = (activeConversation?.messages || [])
+    .map(message => message.job)
+    .filter((job): job is WorkflowJob => !!job && activeStatuses.has(job.status));
+  const conversationBusy = runningJobs.length > 0;
+  const offline = useJobProgress(runningJobs, update => {
+    setActiveConversation(current => current ? {
+      ...current,
+      messages: current.messages.map(item => item.job?.id === update.id
+        ? { ...item, job: applyProgress(item.job, update) } : item),
+    } : current);
+  });
   const historyFiles = useMemo(() => {
     const bySha = new Map<string, AgentMessageFile>();
     (activeConversation?.messages || []).forEach((message) => message.files.forEach((file) => {
@@ -376,24 +383,6 @@ export function DashboardPage() {
     };
   }, [conversationMenuOpen]);
 
-  useEffect(() => {
-    if (!activeConversation || !pollingKey) return;
-    let disposed = false;
-    const refresh = async () => {
-      try {
-        const detail = await api<AgentWorkspaceConversationDetail>(`/agent/conversations/${activeConversation.id}`);
-        if (!disposed) syncConversation(detail);
-      } catch {
-        // Keep the last visible state and retry while the job remains active.
-      }
-    };
-    const timer = window.setInterval(() => void refresh(), 1600);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
-  }, [activeConversation?.id, pollingKey]);
-
   function scrollMessagesToLatest(behavior: ScrollBehavior = "auto") {
     const scroller = messagesScrollerRef.current;
     if (!scroller) return;
@@ -431,7 +420,7 @@ export function DashboardPage() {
     if (!activeConversation || !followLatestRef.current) return;
     const frame = window.requestAnimationFrame(() => scrollMessagesToLatest("auto"));
     return () => window.cancelAnimationFrame(frame);
-  }, [activeConversation?.message_count, activeConversation?.messages, launching, streamingTurn?.answer, streamingTurn?.conversationId]);
+  }, [MarkdownContent, activeConversation?.message_count, activeConversation?.messages, launching, streamingTurn?.answer, streamingTurn?.conversationId]);
 
   function toggleSkill(skill: Skill) {
     if (selectedSkillIds.includes(skill.id)) {
@@ -853,7 +842,7 @@ export function DashboardPage() {
         {composer}
       </> : <div className="agent-workspace-dialogue">
         <header>
-          <div><div><strong>{activeConversation.title}</strong><small>普通消息直接回复 · Skill 任务在当前对话中运行</small></div></div>
+          <div><div><strong>{activeConversation.title}</strong><small>{offline ? "进度连接中断，正在重试…" : "普通消息直接回复 · Skill 任务在当前对话中运行"}</small></div></div>
           <div className="agent-conversation-actions">
             {conversationHistory}
             <button type="button" disabled={launching || Boolean(loadingConversationId)} onClick={startNewConversation}><Plus />新对话</button>
@@ -865,7 +854,7 @@ export function DashboardPage() {
               <div className="agent-workspace-bubble"><StructuredPrompt parts={message.content.parts} fallback={String(message.content.message || "")} />
                 {(message.files.length > 0 || (message.content.files?.length || 0) > 0) && <div className="agent-workspace-files">{message.files.length > 0 ? message.files.map((file) => <span className={file.purged_at ? "expired" : ""} key={file.id}><Paperclip />{file.filename}<small>{file.purged_at ? "已到期" : formatSize(file.size_bytes)}</small>{!file.purged_at && attachmentAnalysisLabel(file) && <em><Check />{attachmentAnalysisLabel(file)}</em>}</span>) : message.content.files?.map((file, index) => <span key={`${file.filename}-${index}`}><Paperclip />{file.filename}<small>{formatSize(file.size_bytes)}</small></span>)}</div>}
               </div><time>{formatTime(message.created_at)}</time>
-            </article> : <article className="agent-workspace-message assistant" key={message.id}><div>{message.kind === "workflow" && message.job ? <WorkflowReply key={message.job.id} job={message.job} onDownload={(job, artifact) => void downloadArtifact(job, artifact)} onRetry={(job) => void retryJob(job)} onEdit={editFailedJob} onAnswered={(updated) => { setActiveConversation((current) => current ? { ...current, messages: current.messages.map((item) => item.job?.id === updated.id ? { ...item, job: updated } : item) } : current); }} /> : <><MarkdownContent className="agent-workspace-answer">{String(message.content.message || "")}</MarkdownContent><time>{formatTime(message.created_at)}{message.model_name ? ` · ${message.model_name}` : ""}{typeof message.content.latency_ms === "number" ? ` · ${formatDuration(message.content.latency_ms)}` : ""}</time></>}</div></article>)}
+            </article> : <article className="agent-workspace-message assistant" key={message.id}><div>{message.kind === "workflow" && message.job ? <WorkflowReply MarkdownContent={MarkdownContent} key={message.job.id} job={message.job} onDownload={(job, artifact) => void downloadArtifact(job, artifact)} onRetry={(job) => void retryJob(job)} onEdit={editFailedJob} onAnswered={(updated) => { setActiveConversation((current) => current ? { ...current, messages: current.messages.map((item) => item.job?.id === updated.id ? { ...item, job: updated } : item) } : current); }} /> : <><MarkdownContent className="agent-workspace-answer">{String(message.content.message || "")}</MarkdownContent><time>{formatTime(message.created_at)}{message.model_name ? ` · ${message.model_name}` : ""}{typeof message.content.latency_ms === "number" ? ` · ${formatDuration(message.content.latency_ms)}` : ""}</time></>}</div></article>)}
             {streamingTurn?.conversationId === activeConversation.id && <>
               <article className="agent-workspace-message user streaming-user">
                 <div className="agent-workspace-bubble">{streamingTurn.prompt}{streamingTurn.attachments.length > 0 && <div className="agent-workspace-files">{streamingTurn.attachments.map((file, index) => <span key={`${file.name}-${index}`}><Paperclip />{file.name}<small>{formatSize(file.size)}</small></span>)}</div>}</div>

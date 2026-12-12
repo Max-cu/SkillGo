@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..attachment_analysis import (
@@ -21,7 +21,8 @@ from ..database import get_db
 from ..deps import current_user
 from ..execution_runtime import complete_run, create_conversation_run, fail_run
 from ..model_gateway import ModelGatewayError, OpenAICompatibleGateway, get_model_gateway
-from ..models import AgentConversation, AgentMessage, AgentMessageFile, User, utcnow
+from ..read_options import CONVERSATION_DETAIL
+from ..models import AgentConversation, AgentMessage, AgentMessageFile, AgentRun, User, utcnow
 from ..schemas import (
     AgentConversationCreate,
     AgentConversationDetail,
@@ -284,14 +285,15 @@ def _persist_message_files(
 
 
 def _owned_conversation(
-    db: Session, conversation_id: str, user: User
+    db: Session, conversation_id: str, user: User, *, detail: bool = False
 ) -> AgentConversation:
-    conversation = db.scalar(
-        select(AgentConversation).where(
-            AgentConversation.id == conversation_id,
-            AgentConversation.user_id == user.id,
-        )
+    statement = select(AgentConversation).where(
+        AgentConversation.id == conversation_id,
+        AgentConversation.user_id == user.id,
     )
+    if detail:
+        statement = statement.options(CONVERSATION_DETAIL)
+    conversation = db.scalar(statement)
     if conversation is None:
         raise HTTPException(status_code=404, detail="工作台会话不存在")
     return conversation
@@ -444,12 +446,16 @@ def list_agent_conversations(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> list[AgentConversationRead]:
-    conversations = db.scalars(
-        select(AgentConversation)
+    # Counting never needs the messages, attachment metadata or model output.
+    count = select(func.count(AgentMessage.id)).where(
+        AgentMessage.conversation_id == AgentConversation.id).scalar_subquery()
+    conversations = db.execute(
+        select(AgentConversation.id, AgentConversation.title, AgentConversation.created_at,
+               AgentConversation.updated_at, count.label("message_count"))
         .where(AgentConversation.user_id == user.id)
         .order_by(AgentConversation.updated_at.desc())
-    ).all()
-    return [_conversation_read(item) for item in conversations]
+    ).mappings()
+    return [AgentConversationRead.model_validate(item) for item in conversations]
 
 
 @router.get(
@@ -461,7 +467,7 @@ def get_agent_conversation(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> AgentConversationDetail:
-    return _conversation_detail(_owned_conversation(db, conversation_id, user))
+    return _conversation_detail(_owned_conversation(db, conversation_id, user, detail=True))
 
 
 @router.patch(
@@ -521,6 +527,110 @@ def delete_agent_conversation(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@dataclass(frozen=True)
+class _PreparedTurn:
+    conversation: AgentConversation
+    user: User
+    gateway: OpenAICompatibleGateway
+    messages: list[dict[str, str]]
+    files: list[ResolvedMessageFile]
+    text: str
+    analysis_mode: str
+
+    def save_request(self, db: Session) -> AgentMessage:
+        message = AgentMessage(
+            conversation_id=self.conversation.id, user_id=self.user.id,
+            role="user", kind="text",
+            content={"message": self.text, "attachment_analysis_mode": self.analysis_mode},
+        )
+        db.add(message)
+        db.flush()
+        return message
+
+    def attach_request(self, db: Session, run: AgentRun, message: AgentMessage) -> None:
+        run.request_message_id = message.id
+        _persist_message_files(
+            db, conversation=self.conversation, message=message, user=self.user, files=self.files,
+        )
+
+    def save_reply(
+        self, db: Session, run: AgentRun, *, reply: str, latency_ms: int | None,
+        model_name: str, token_usage: dict, streamed: bool,
+    ) -> AgentMessage:
+        assistant = AgentMessage(
+            conversation_id=self.conversation.id, user_id=self.user.id,
+            role="assistant", kind="text",
+            content={"message": reply, "latency_ms": latency_ms},
+            model_name=model_name, token_usage=token_usage,
+        )
+        db.add(assistant)
+        db.flush()
+        self.conversation.updated_at = utcnow()
+        common = {"model_name": model_name, "file_count": len(self.files)}
+        if streamed:
+            common["streamed"] = True
+        details = {**common, "attachment_analysis_mode": self.analysis_mode}
+        if streamed:
+            details["latency_ms"] = latency_ms
+        add_audit(
+            db, actor=self.user, action="agent_conversation.message",
+            resource_type="agent_conversation", resource_id=self.conversation.id, details=details,
+        )
+        complete_run(
+            db, run, response_message_id=assistant.id,
+            summary={**common, "latency_ms": latency_ms, "token_usage": token_usage},
+        )
+        db.commit()
+        return assistant
+
+
+async def _prepare_turn(
+    db: Session, user: User, gateway: OpenAICompatibleGateway, conversation_id: str, *,
+    message: str, model_name: str, ocr_enabled: bool, file: UploadFile | None,
+    files: list[UploadFile] | None, existing_file_ids: str,
+) -> _PreparedTurn:
+    conversation = _owned_conversation(db, conversation_id, user)
+    clean_message = message.strip()
+    resolved_files = await _resolve_message_files(
+        db,
+        conversation=conversation,
+        user=user,
+        legacy_file=file,
+        uploads=files,
+        existing_file_ids=existing_file_ids,
+        gateway=gateway,
+        user_instruction=clean_message,
+        ocr_enabled=ocr_enabled,
+    )
+    if not clean_message and not resolved_files:
+        raise HTTPException(status_code=422, detail="请输入消息或添加附件")
+    try:
+        selected_gateway = gateway.for_model(model_name)
+    except ModelGatewayError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+
+    prompt = _append_file_context(
+        clean_message or "请阅读并说明这些附件的主要内容。",
+        resolved_files,
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": GENERAL_AGENT_SYSTEM_PROMPT,
+        },
+        *_model_history(conversation),
+        {"role": "user", "content": prompt},
+    ]
+    return _PreparedTurn(
+        conversation=conversation, user=user, gateway=selected_gateway, messages=messages,
+        files=resolved_files, text=clean_message or "请阅读并说明附件的主要内容。",
+        analysis_mode=_resolved_analysis_mode(resolved_files, ocr_enabled),
+    )
+
+
 @router.post(
     "/agent/conversations/{conversation_id}/messages",
     response_model=AgentConversationDetail,
@@ -537,50 +647,19 @@ async def send_agent_message(
     db: Session = Depends(get_db),
     gateway: OpenAICompatibleGateway = Depends(get_model_gateway),
 ) -> AgentConversationDetail:
-    conversation = _owned_conversation(db, conversation_id, user)
-    clean_message = message.strip()
-    resolved_files = await _resolve_message_files(
-        db,
-        conversation=conversation,
-        user=user,
-        legacy_file=file,
-        uploads=files,
-        existing_file_ids=existing_file_ids,
-        gateway=gateway,
-        user_instruction=clean_message,
-        ocr_enabled=ocr_enabled,
+    turn = await _prepare_turn(
+        db, user, gateway, conversation_id, message=message, model_name=model_name,
+        ocr_enabled=ocr_enabled, file=file, files=files, existing_file_ids=existing_file_ids,
     )
-    if not clean_message and not resolved_files:
-        raise HTTPException(status_code=422, detail="请输入消息或添加附件")
-    try:
-        selected_gateway = gateway.for_model(model_name)
-    except ModelGatewayError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"code": exc.code, "message": str(exc)},
-        ) from exc
-
-    prompt = _append_file_context(
-        clean_message or "请阅读并说明这些附件的主要内容。",
-        resolved_files,
-    )
-    messages = [
-        {
-            "role": "system",
-            "content": GENERAL_AGENT_SYSTEM_PROMPT,
-        },
-        *_model_history(conversation),
-        {"role": "user", "content": prompt},
-    ]
     run = create_conversation_run(
         db,
         user_id=user.id,
-        conversation_id=conversation.id,
-        model_name=selected_gateway.model_name,
+        conversation_id=turn.conversation.id,
+        model_name=turn.gateway.model_name,
     )
     db.commit()
     try:
-        result = await selected_gateway.chat(messages=messages)
+        result = await turn.gateway.chat(messages=turn.messages)
     except ModelGatewayError as exc:
         fail_run(db, run, error_code=exc.code, error_message=str(exc))
         db.commit()
@@ -590,67 +669,14 @@ async def send_agent_message(
             detail={"code": exc.code, "message": str(exc)},
         ) from exc
 
-    user_message = AgentMessage(
-        conversation_id=conversation.id,
-        user_id=user.id,
-        role="user",
-        kind="text",
-        content={
-            "message": clean_message or "请阅读并说明附件的主要内容。",
-            "attachment_analysis_mode": _resolved_analysis_mode(resolved_files, ocr_enabled),
-        },
+    # Non-streaming requests persist the user message only on model success.
+    turn.attach_request(db, run, turn.save_request(db))
+    turn.save_reply(
+        db, run, reply=str(result.output["message"]), latency_ms=result.latency_ms,
+        model_name=result.model_name, token_usage=result.token_usage, streamed=False,
     )
-    db.add(user_message)
-    db.flush()
-    run.request_message_id = user_message.id
-    _persist_message_files(
-        db,
-        conversation=conversation,
-        message=user_message,
-        user=user,
-        files=resolved_files,
-    )
-    assistant = AgentMessage(
-        conversation_id=conversation.id,
-        user_id=user.id,
-        role="assistant",
-        kind="text",
-        content={
-            "message": str(result.output["message"]),
-            "latency_ms": result.latency_ms,
-        },
-        model_name=result.model_name,
-        token_usage=result.token_usage,
-    )
-    db.add(assistant)
-    db.flush()
-    conversation.updated_at = utcnow()
-    add_audit(
-        db,
-        actor=user,
-        action="agent_conversation.message",
-        resource_type="agent_conversation",
-        resource_id=conversation.id,
-        details={
-            "model_name": result.model_name,
-            "file_count": len(resolved_files),
-            "attachment_analysis_mode": _resolved_analysis_mode(resolved_files, ocr_enabled),
-        },
-    )
-    complete_run(
-        db,
-        run,
-        response_message_id=assistant.id,
-        summary={
-            "model_name": result.model_name,
-            "latency_ms": result.latency_ms,
-            "token_usage": result.token_usage,
-            "file_count": len(resolved_files),
-        },
-    )
-    db.commit()
-    db.refresh(conversation)
-    return _conversation_detail(conversation)
+    db.refresh(turn.conversation)
+    return _conversation_detail(turn.conversation)
 
 
 @router.post("/agent/conversations/{conversation_id}/messages/stream")
@@ -667,76 +693,28 @@ async def stream_agent_message(
     gateway: OpenAICompatibleGateway = Depends(get_model_gateway),
 ) -> StreamingResponse:
     """Stream a normal workspace reply and persist the completed turn."""
-    conversation = _owned_conversation(db, conversation_id, user)
-    clean_message = message.strip()
-    resolved_files = await _resolve_message_files(
-        db,
-        conversation=conversation,
-        user=user,
-        legacy_file=file,
-        uploads=files,
-        existing_file_ids=existing_file_ids,
-        gateway=gateway,
-        user_instruction=clean_message,
-        ocr_enabled=ocr_enabled,
+    turn = await _prepare_turn(
+        db, user, gateway, conversation_id, message=message, model_name=model_name,
+        ocr_enabled=ocr_enabled, file=file, files=files, existing_file_ids=existing_file_ids,
     )
-    if not clean_message and not resolved_files:
-        raise HTTPException(status_code=422, detail="请输入消息或添加附件")
-    try:
-        selected_gateway = gateway.for_model(model_name)
-    except ModelGatewayError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"code": exc.code, "message": str(exc)},
-        ) from exc
 
-    prompt = _append_file_context(
-        clean_message or "请阅读并说明这些附件的主要内容。",
-        resolved_files,
-    )
-    messages = [
-        {
-            "role": "system",
-            "content": GENERAL_AGENT_SYSTEM_PROMPT,
-        },
-        *_model_history(conversation),
-        {"role": "user", "content": prompt},
-    ]
-
-    user_message = AgentMessage(
-        conversation_id=conversation.id,
-        user_id=user.id,
-        role="user",
-        kind="text",
-        content={
-            "message": clean_message or "请阅读并说明附件的主要内容。",
-            "attachment_analysis_mode": _resolved_analysis_mode(resolved_files, ocr_enabled),
-        },
-    )
-    db.add(user_message)
-    db.flush()
+    # Streaming commits the request before the first event, including on failure.
+    user_message = turn.save_request(db)
     run = create_conversation_run(
         db,
         user_id=user.id,
-        conversation_id=conversation.id,
-        model_name=selected_gateway.model_name,
+        conversation_id=turn.conversation.id,
+        model_name=turn.gateway.model_name,
     )
-    run.request_message_id = user_message.id
-    _persist_message_files(
-        db,
-        conversation=conversation,
-        message=user_message,
-        user=user,
-        files=resolved_files,
-    )
-    conversation.updated_at = utcnow()
+    turn.attach_request(db, run, user_message)
+    turn.conversation.updated_at = utcnow()
     db.commit()
 
     async def generate():
         chunks: list[str] = []
         completion: dict = {}
         try:
-            async for event in selected_gateway.chat_stream(messages=messages):
+            async for event in turn.gateway.chat_stream(messages=turn.messages):
                 if event.get("type") == "delta":
                     chunks.append(str(event.get("text") or ""))
                 elif event.get("type") == "done":
@@ -765,52 +743,16 @@ async def stream_agent_message(
                 ensure_ascii=False,
             ) + "\n"
             return
-        assistant = AgentMessage(
-            conversation_id=conversation.id,
-            user_id=user.id,
-            role="assistant",
-            kind="text",
-            content={
-                "message": reply,
-                "latency_ms": completion.get("latency_ms"),
-            },
-            model_name=str(completion.get("model_name") or selected_gateway.connection.model_name),
+        assistant = turn.save_reply(
+            db, run, reply=reply, latency_ms=completion.get("latency_ms"),
+            model_name=str(completion.get("model_name") or turn.gateway.connection.model_name),
             token_usage=completion.get("token_usage") if isinstance(completion.get("token_usage"), dict) else {},
+            streamed=True,
         )
-        db.add(assistant)
-        db.flush()
-        conversation.updated_at = utcnow()
-        add_audit(
-            db,
-            actor=user,
-            action="agent_conversation.message",
-            resource_type="agent_conversation",
-            resource_id=conversation.id,
-            details={
-                "model_name": assistant.model_name,
-                "file_count": len(resolved_files),
-                "attachment_analysis_mode": _resolved_analysis_mode(resolved_files, ocr_enabled),
-                "streamed": True,
-                "latency_ms": completion.get("latency_ms"),
-            },
-        )
-        complete_run(
-            db,
-            run,
-            response_message_id=assistant.id,
-            summary={
-                "model_name": assistant.model_name,
-                "latency_ms": completion.get("latency_ms"),
-                "token_usage": assistant.token_usage,
-                "file_count": len(resolved_files),
-                "streamed": True,
-            },
-        )
-        db.commit()
         yield json.dumps(
             {
                 "type": "persisted",
-                "conversation_id": conversation.id,
+                "conversation_id": turn.conversation.id,
                 "message_id": assistant.id,
                 "latency_ms": completion.get("latency_ms"),
             },

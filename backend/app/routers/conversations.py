@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from ..conversation_service import can_run_version, conversation_detail, conversation_read
 from ..database import get_db
-from ..deps import current_user
+from ..deps import current_user, owned_conversation
 from ..models import Conversation, ConversationMessage, SkillType, SkillVersion, User, WorkspaceFile, utcnow
 from ..schemas import (
     ConversationCreate,
@@ -20,18 +20,6 @@ from ..storage import storage
 
 
 router = APIRouter(tags=["conversations"])
-
-
-def _owned_conversation(db: Session, conversation_id: str, user: User) -> Conversation:
-    conversation = db.scalar(
-        select(Conversation).where(
-            Conversation.id == conversation_id,
-            Conversation.user_id == user.id,
-        )
-    )
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    return conversation
 
 
 def _next_conversation_title(db: Session, user: User, skill_id: str) -> str:
@@ -105,7 +93,7 @@ def get_conversation(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> ConversationDetail:
-    return conversation_detail(db, _owned_conversation(db, conversation_id, user))
+    return conversation_detail(db, owned_conversation(db, conversation_id, user))
 
 
 @router.patch("/conversations/{conversation_id}", response_model=ConversationRead)
@@ -115,7 +103,7 @@ def update_conversation(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> ConversationRead:
-    conversation = _owned_conversation(db, conversation_id, user)
+    conversation = owned_conversation(db, conversation_id, user)
     previous_title = conversation.title
     conversation.title = payload.title
     conversation.updated_at = utcnow()
@@ -138,7 +126,7 @@ def clear_conversation(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> Message:
-    conversation = _owned_conversation(db, conversation_id, user)
+    conversation = owned_conversation(db, conversation_id, user)
     if conversation.is_running:
         raise HTTPException(status_code=409, detail="Conversation is currently running")
     db.execute(
@@ -164,7 +152,7 @@ def delete_conversation(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> Response:
-    conversation = _owned_conversation(db, conversation_id, user)
+    conversation = owned_conversation(db, conversation_id, user)
     if conversation.is_running:
         raise HTTPException(status_code=409, detail="Conversation is currently running")
     workspace_paths = list(

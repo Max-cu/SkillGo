@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..deps import admin_user, super_admin_user
+from ..read_options import VERSION_READ
 from ..models import AgentConversation, AgentMessage, AgentMessageFile, AgentRun, AgentRunEvent, Artifact, AuditEvent, Conversation, ConversationMessage, Endpoint, Favorite, JobEvent, JobInputFile, JobStatus, JobStep, Role, Run, Skill, SkillVersion, User, VersionStatus, WorkflowEndpointRequest, WorkflowJob, WorkflowJobModel, WorkflowJobPrompt, WorkflowJobSkill, WorkspaceFile, utcnow
 from ..schemas import Message, SkillFlowUpdate, NetworkAccessUpdate, ReviewDecision, StorageOverview, SystemSummary, UserAdminPatch, UserDeleteRequest, UserRead, UserRolePatch, VersionRead
 from ..services import add_audit
@@ -29,7 +30,7 @@ def review_queue(
 ) -> list[SkillVersion]:
     return list(
         db.scalars(
-            select(SkillVersion)
+            select(SkillVersion).options(*VERSION_READ)
             .where(SkillVersion.status.in_([VersionStatus.SUBMITTED, VersionStatus.REVIEWING]))
             .order_by(SkillVersion.created_at.asc())
         ).all()
@@ -42,7 +43,7 @@ def published_versions(
 ) -> list[SkillVersion]:
     return list(
         db.scalars(
-            select(SkillVersion)
+            select(SkillVersion).options(*VERSION_READ)
             .where(SkillVersion.status == VersionStatus.PUBLISHED)
             .order_by(SkillVersion.published_at.desc(), SkillVersion.created_at.desc())
             .limit(200)

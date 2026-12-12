@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
-from .models import InvocationType, JobStatus, JobStepStatus, Role, RunStatus, SkillType, VersionStatus, Visibility
+from .models import InvocationType, JobStatus, JobStepStatus, Role, RunStatus, SkillType, SkillVersion, VersionStatus, Visibility
 
 
 class UserCreate(BaseModel):
@@ -97,6 +97,14 @@ class SkillRead(BaseModel):
 
 class VersionRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_runtime_once(cls, value: object) -> object:
+        if not isinstance(value, SkillVersion):
+            return value
+        fields = value.runtime_fields
+        return {key: fields[key] if key in fields else getattr(value, key) for key in cls.model_fields}
 
     id: str
     skill_id: str
@@ -193,6 +201,41 @@ class WorkflowJobSkillRead(BaseModel):
     position: int
 
 
+class WorkflowJobSummary(BaseModel):
+    id: str
+    skill_id: str
+    skill_version_id: str
+    skill_name: str
+    version: str
+    status: JobStatus
+    instruction: str
+    created_at: datetime
+    artifact_count: int
+    skill_count: int
+
+
+class WorkflowJobPage(BaseModel):
+    items: list[WorkflowJobSummary]
+    counts: dict[str, int]
+
+
+class WorkflowJobProgress(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    status: JobStatus
+    error_code: str | None
+    error_message: str | None
+    pending_question: dict | None
+    execution_plan: dict | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    updated_at: datetime
+    steps: list[JobStepRead]
+    artifacts: list[ArtifactRead]
+    events: list[JobEventRead]
+
+
 class WorkflowJobRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -228,30 +271,25 @@ class WorkflowJobRead(BaseModel):
     selected_skills: list[WorkflowJobSkillRead] = Field(default_factory=list)
 
 
+def _normalize_title(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        raise ValueError("Conversation title cannot be empty")
+    return value
+
+
 class AgentConversationCreate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=160)
 
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip()
-        if not value:
-            raise ValueError("Conversation title cannot be empty")
-        return value
+    normalize_title = field_validator("title")(_normalize_title)
 
 
 class AgentConversationUpdate(BaseModel):
     title: str = Field(min_length=1, max_length=160)
 
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Conversation title cannot be empty")
-        return value
+    normalize_title = field_validator("title")(_normalize_title)
 
 
 class AgentMessageFileRead(BaseModel):
@@ -372,27 +410,13 @@ class ConversationCreate(BaseModel):
     version_id: str
     title: str | None = Field(default=None, min_length=1, max_length=160)
 
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip()
-        if not value:
-            raise ValueError("Conversation title cannot be empty")
-        return value
+    normalize_title = field_validator("title")(_normalize_title)
 
 
 class ConversationUpdate(BaseModel):
     title: str = Field(min_length=1, max_length=160)
 
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Conversation title cannot be empty")
-        return value
+    normalize_title = field_validator("title")(_normalize_title)
 
 
 class ConversationMessageRead(BaseModel):

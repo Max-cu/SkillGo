@@ -38,7 +38,7 @@ from .execution_runtime import (
 from .model_gateway import ModelGatewayError, get_model_gateway
 from .models import AgentRun, Artifact, JobStatus, JobStepStatus, RunStatus, User, WorkflowJob, WorkflowJobMemory, utcnow
 from .runtime_profile import version_runtime_profile
-from .environment_capabilities import preflight_environment
+from .environment_capabilities import preflight_environment, reuse_image_probe
 from .prepared_dependencies import annotate_prepared_dependencies
 from .sandbox_agent_loop import (
     AgentNeedsInput,
@@ -452,11 +452,19 @@ async def execute_sandbox_job(
                 if binding and binding.environment.status in {'failed', 'revoked'}:
                     raise SandboxRuntimeError('SANDBOX_ENVIRONMENT_UNAVAILABLE', 'Skill 环境准备失败或已停用')
             staged_packages: dict[str, bytes] = {}
+            immutable_paths: set[str] = set()
             skill_contexts: list[dict[str, Any]] = []
             for index, version in enumerate(selected_versions, 1):
                 package = storage.read(version.package_path)
+                archive_path = f"skill-packages/{index:02d}.zip"
+                extract_root = f"/workspace/skills/{index:02d}-{version.skill.slug}"
+                # Index package files during the metadata pass. Only these exact
+                # entries are excluded from snapshots, never generated neighbors.
+                immutable_paths.add(f"/workspace/{archive_path}")
                 with zipfile.ZipFile(io.BytesIO(package)) as archive:
                     names = archive.namelist()
+                    immutable_paths.update(f"{extract_root}/{info.filename}"
+                                           for info in archive.infolist() if not info.is_dir())
                 runtime_requirements = (
                     version_runtime_profile(version).get("requirements") or {}
                 )
@@ -483,8 +491,6 @@ async def execute_sandbox_job(
                         "dependency_preparation": "platform",
                         "dependency_files": dependency_files[:50],
                     }
-                archive_path = f"skill-packages/{index:02d}.zip"
-                extract_root = f"/workspace/skills/{index:02d}-{version.skill.slug}"
                 staged_packages[archive_path] = package
                 skill_contexts.append(
                     {
@@ -597,33 +603,6 @@ async def execute_sandbox_job(
                                 "SANDBOX_PACKAGE_SETUP_FAILED",
                                 setup.stderr or f"Could not unpack Skill package: {context['name']}",
                             )
-                # Register the exact immutable file set from the zips so the
-                # workspace snapshot can exclude package content while still
-                # capturing files the agent generates inside the package tree.
-                immutable_paths: set[str] = set()
-                for context in skill_contexts:
-                    # context["archive_path"] is the in-sandbox absolute path
-                    # (/workspace/skill-packages/NN.zip); staged_packages is
-                    # keyed by the workspace-relative name.
-                    archive_in_workspace = str(context["archive_path"])
-                    staged_key = archive_in_workspace
-                    if staged_key.startswith("/workspace/"):
-                        staged_key = staged_key[len("/workspace/"):]
-                    immutable_paths.add(archive_in_workspace)
-                    package = staged_packages.get(staged_key)
-                    if package is None:
-                        logger.warning(
-                            "Skill package missing from stage job_id=%s key=%s",
-                            job.id, staged_key,
-                        )
-                        continue
-                    with zipfile.ZipFile(io.BytesIO(package)) as package_zip:
-                        root = str(context["extract_root"]).rstrip("/")
-                        immutable_paths.update(
-                            f"{root}/{info.filename}"
-                            for info in package_zip.infolist()
-                            if not info.is_dir()
-                        )
                 # User-provided inputs are read-only for the agent and are
                 # re-staged from object storage by provision_inputs, so keep
                 # their bytes out of every turn-boundary snapshot.
@@ -632,16 +611,20 @@ async def execute_sandbox_job(
                 )
                 sandbox.immutable_workspace_paths = frozenset(immutable_paths)
                 available_binaries = await _preflight_sandbox_binaries(sandbox, skill_contexts)
-                environment = await preflight_environment(sandbox, skill_contexts)
+                environment = None if checkpoint_bundle else reuse_image_probe(sandbox, skill_contexts, prepared)
+                if environment is None:
+                    environment = await preflight_environment(sandbox, skill_contexts)
                 annotate_prepared_dependencies(environment, prepared)
                 if job.memory is None:
                     job.memory = WorkflowJobMemory(data={})
                 job.memory.data = {**(job.memory.data or {}), 'environment': environment}
                 await sandbox.write_text('/workspace/work/environment.json', json.dumps(environment, ensure_ascii=False, indent=2))
-                add_job_event(db, job, 'status', '运行环境已核验',
+                reused = environment.get("probe_source") == "prepared_image"
+                add_job_event(db, job, 'status', '已复用上传阶段的环境核验' if reused else '运行环境已核验',
                               '本次所需能力：' + ('、'.join(cap for cap in environment.get('requested_capabilities', environment['capabilities'])
                                                       if cap in environment['capabilities']) or '基础 Python 环境'),
                               status='succeeded', data={'capabilities': environment['capabilities'],
+                                                       'probe_source': 'prepared_image' if reused else 'sandbox',
                                                        'requested_capabilities': environment.get('requested_capabilities', []),
                                                        'image_id': environment.get('image_id')})
                 dependencies = environment.get('prepared_dependencies') or {}
