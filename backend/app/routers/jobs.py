@@ -20,6 +20,7 @@ from ..attachment_analysis import (
     attachment_media_type,
     run_attachment_analyses,
 )
+from .. import artifact_preview as preview
 from ..config import settings
 from ..attachment_requests import MAX_REQUEST_ATTACHMENTS, parse_existing_file_ids
 from ..conversation_service import can_run_version
@@ -673,6 +674,15 @@ def _cancel_job(
     return Message(message="Workflow job cancelled")
 
 
+def _job_artifact(db: Session, job: WorkflowJob, artifact_id: str) -> Artifact:
+    artifact = db.get(Artifact, artifact_id)
+    if artifact is None or artifact.job_id != job.id or artifact.user_id != job.user_id:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    if artifact.purged_at is not None:
+        raise HTTPException(status_code=410, detail="产物已超过 15 天保留期")
+    return artifact
+
+
 def _artifact_download(
     db: Session,
     job: WorkflowJob,
@@ -681,11 +691,7 @@ def _artifact_download(
     actor: User | None,
     audit_details: dict | None = None,
 ) -> Response:
-    artifact = db.get(Artifact, artifact_id)
-    if artifact is None or artifact.job_id != job.id or artifact.user_id != job.user_id:
-        raise HTTPException(status_code=404, detail="Artifact not found")
-    if artifact.purged_at is not None:
-        raise HTTPException(status_code=410, detail="产物已超过 15 天保留期")
+    artifact = _job_artifact(db, job, artifact_id)
     data = storage.read(artifact.storage_path)
     details = {"job_id": job.id, "sha256": artifact.sha256}
     details.update(audit_details or {})
@@ -1257,6 +1263,58 @@ def list_workflow_endpoint_artifacts(
     endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     job = _endpoint_job(db, endpoint, job_id)
     return [ArtifactRead.model_validate(item) for item in job.artifacts]
+
+
+def _issue_preview(db, response, artifact, *, user=None, endpoint=None, origin=None):
+    link = preview.issue(artifact, endpoint, origin)
+    response.headers.update(preview.NO_STORE)
+    add_audit(db, actor=user, action="workflow_artifact.preview_link",
+              resource_type="artifact", resource_id=artifact.id,
+              details={"job_id": artifact.job_id, "endpoint_id": endpoint.id if endpoint else None,
+                       "embed_origin": origin})
+    db.commit()
+    return link
+
+
+@router.post("/workflow-endpoints/{endpoint_slug}/jobs/{job_id}/artifacts/{artifact_id}/preview-url")
+def endpoint_preview_link(
+    endpoint_slug: str, job_id: str, artifact_id: str, response: Response,
+    options: preview.PreviewOptions | None = None,
+    endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
+    db: Session = Depends(get_db),
+) -> preview.PreviewLink:
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
+    job = _endpoint_job(db, endpoint, job_id)
+    return _issue_preview(db, response, _job_artifact(db, job, artifact_id),
+                          endpoint=endpoint, origin=options.embed_origin if options else None)
+
+
+@router.post("/jobs/{job_id}/artifacts/{artifact_id}/preview-url")
+def user_preview_link(
+    job_id: str, artifact_id: str, response: Response,
+    user: User = Depends(current_user), db: Session = Depends(get_db),
+) -> preview.PreviewLink:
+    return _issue_preview(db, response, _job_artifact(db, _owned_job(db, job_id, user), artifact_id), user=user)
+
+
+@router.get(preview.PATH, response_class=Response)
+def show_preview(
+    ticket: str = "", x_skillgo_preview_ticket: Annotated[str | None, Header(include_in_schema=False)] = None,
+    db: Session = Depends(get_db),
+) -> Response:
+    claims = preview.verify(ticket or x_skillgo_preview_ticket or "")
+    user = db.get(User, claims["sub"])
+    if user is None or not user.is_active:
+        raise HTTPException(403, "Preview unavailable", headers=preview.NO_STORE)
+    endpoint = None
+    if claims.get("endpoint"):
+        endpoint = db.get(Endpoint, claims["endpoint"])
+        if (not endpoint or not endpoint.is_active or endpoint.deleted_at or endpoint.owner_id != user.id):
+            raise HTTPException(403, "Preview unavailable", headers=preview.NO_STORE)
+        job = _endpoint_job(db, endpoint, claims["job"])
+    else:
+        job = _owned_job(db, claims["job"], user)
+    return preview.render(_job_artifact(db, job, claims["artifact"]), claims, endpoint)
 
 
 @router.get("/workflow-endpoints/{endpoint_slug}/jobs/{job_id}/artifacts/{artifact_id}/download")

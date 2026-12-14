@@ -34,6 +34,7 @@ class Settings:
         "SKILLGO_JWT_SECRET", "development-only-change-this-secret"
     )
     access_token_minutes: int = int(os.getenv("SKILLGO_ACCESS_TOKEN_MINUTES", "480"))
+    preview_origins: tuple[str, ...] = _csv("SKILLGO_PREVIEW_ORIGINS", "")
     cors_origins: tuple[str, ...] = _csv(
         "SKILLGO_CORS_ORIGINS", "http://localhost:5173"
     )

@@ -1,3 +1,4 @@
+import { ArtifactPreview } from "./ArtifactPreview";
 import { workflowStatusLabels } from "./jobProgress";
 import { useLoad } from "./useLoad";
 import { AgentInsights } from "./AgentInsights";
@@ -216,6 +217,7 @@ function WorkflowReply({ job, onDownload, onRetry, onEdit, onAnswered, MarkdownC
     {finalEvent && <MarkdownContent className="agent-run-answer">{finalEvent.detail}</MarkdownContent>}
     {["failed", "blocked", "cancelled"].includes(job.status) && <div className="agent-run-recovery"><button type="button" onClick={() => onRetry(job)}><RotateCw />原样重试</button><button type="button" onClick={() => onEdit(job)}><PencilLine />修改后再运行</button></div>}
     {job.artifacts.length > 0 && <div className="agent-run-artifacts"><header><span>生成的文件</span></header>{job.artifacts.map((artifact) => <button type="button" key={artifact.id} disabled={Boolean(artifact.purged_at)} onClick={() => onDownload(job, artifact)}><FileCheck2 /><span><strong>{artifact.filename}</strong><small>{artifact.purged_at ? "已超过 15 天保留期" : `${formatSize(artifact.size_bytes)} · ${artifact.verified ? "已校验" : "校验中"}`}</small></span>{artifact.purged_at ? <FolderClock /> : <Download />}</button>)}</div>}
+    <ArtifactPreview job={job} />
     {!running && <footer className="agent-run-meta">
       <span>{job.model_name || "默认模型"}</span><i />
       <span>{formatDuration(totalDuration)}</span><i />

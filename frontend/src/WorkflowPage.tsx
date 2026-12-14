@@ -1,3 +1,4 @@
+import { ArtifactPreview } from "./ArtifactPreview";
 import { AgentInsights } from "./AgentInsights";
 import { applyProgress, useJobProgress, liveStatuses as activeStatuses } from "./useJobProgress";
 import { WorkflowQuestion } from "./WorkflowQuestion";
@@ -264,6 +265,7 @@ export function WorkflowPage() {
               </div>
               {finalEvent && <div className="workflow-final-answer"><strong>已完成</strong><p>{finalEvent.detail}</p></div>}
               {selectedJob.artifacts.length > 0 && <div className="workflow-agent-artifacts"><span>生成的文件</span>{selectedJob.artifacts.map((artifact) => <button type="button" key={artifact.id} disabled={Boolean(artifact.purged_at)} onClick={() => void downloadArtifact(selectedJob, artifact)}><FileCheck2 /><span><strong>{artifact.filename}</strong><small>{artifact.purged_at ? "已超过 15 天保留期" : `${formatPackageSize(artifact.size_bytes)} · ${artifact.verified ? "已校验" : "校验中"}`}</small></span>{artifact.purged_at ? <Clock3 /> : <Download />}</button>)}</div>}
+              <ArtifactPreview job={selectedJob} />
             </div></article>
           </>}
           <div ref={messagesEndRef} />
