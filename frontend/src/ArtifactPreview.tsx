@@ -37,8 +37,7 @@ export function ArtifactPreview({ job }: { job: WorkflowJob }) {
       <header><strong>{current?.title}</strong>
         <button type="button" aria-label="关闭预览" onClick={() => dialog.current?.close()}><X size={20} /></button>
       </header>
-      {current && <iframe title={current.title} sandbox="" referrerPolicy="no-referrer" src={current.url} />}
-      <footer>静态预览已禁用脚本和外部资源。链接失效时请关闭后重新打开。</footer>
+      {current && <iframe title={current.title} sandbox="allow-scripts" referrerPolicy="no-referrer" src={current.url} />}
     </dialog>, document.body)}
   </div>;
 }

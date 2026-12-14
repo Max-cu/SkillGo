@@ -1265,8 +1265,12 @@ def list_workflow_endpoint_artifacts(
     return [ArtifactRead.model_validate(item) for item in job.artifacts]
 
 
-def _issue_preview(db, response, artifact, *, user=None, endpoint=None, origin=None):
-    link = preview.issue(artifact, endpoint, origin)
+def _issue_preview(
+    db: Session, response: Response, job: WorkflowJob, artifact_id: str, *,
+    user: User | None = None, endpoint: Endpoint | None = None, origin: str | None = None,
+) -> preview.PreviewLink:
+    artifact = _job_artifact(db, job, artifact_id)
+    link = preview.issue(artifact, endpoint, origin, finished_at=job.finished_at)
     response.headers.update(preview.NO_STORE)
     add_audit(db, actor=user, action="workflow_artifact.preview_link",
               resource_type="artifact", resource_id=artifact.id,
@@ -1285,7 +1289,7 @@ def endpoint_preview_link(
 ) -> preview.PreviewLink:
     endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     job = _endpoint_job(db, endpoint, job_id)
-    return _issue_preview(db, response, _job_artifact(db, job, artifact_id),
+    return _issue_preview(db, response, job, artifact_id,
                           endpoint=endpoint, origin=options.embed_origin if options else None)
 
 
@@ -1294,7 +1298,7 @@ def user_preview_link(
     job_id: str, artifact_id: str, response: Response,
     user: User = Depends(current_user), db: Session = Depends(get_db),
 ) -> preview.PreviewLink:
-    return _issue_preview(db, response, _job_artifact(db, _owned_job(db, job_id, user), artifact_id), user=user)
+    return _issue_preview(db, response, _owned_job(db, job_id, user), artifact_id, user=user)
 
 
 @router.get(preview.PATH, response_class=Response)
@@ -1314,6 +1318,7 @@ def show_preview(
         job = _endpoint_job(db, endpoint, claims["job"])
     else:
         job = _owned_job(db, claims["job"], user)
+    preview.retention_deadline(job.finished_at, utcnow())
     return preview.render(_job_artifact(db, job, claims["artifact"]), claims, endpoint)
 
 

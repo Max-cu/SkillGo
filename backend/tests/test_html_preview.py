@@ -1,12 +1,13 @@
 import hashlib
 from dataclasses import replace
+from datetime import timedelta
 
 import jwt
 import pytest
 
 from app import artifact_preview as preview, config
 from app.database import SessionLocal
-from app.models import Artifact, Endpoint, utcnow
+from app.models import Artifact, Endpoint, WorkflowJob, utcnow
 from app.storage import storage
 from test_workflow_endpoints import deploy_endpoint, publish_sandbox_skill
 
@@ -49,7 +50,9 @@ def test_signed_preview_and_download(client, report, user_headers, owner_headers
     assert response.headers["content-type"] == "text/html; charset=utf-8"
     assert "x-frame-options" not in response.headers
     policy = response.headers["content-security-policy"]
-    assert f"frame-ancestors {ORIGIN}; sandbox;" in policy and "script-src 'none'" in policy
+    assert f"frame-ancestors {ORIGIN}; sandbox allow-scripts;" in policy
+    assert "script-src 'unsafe-inline'" in policy and "allow-same-origin" not in policy
+    assert "connect-src 'none'" in policy and "default-src 'none'" in policy
     assert response.headers["referrer-policy"] == "no-referrer"
     assert client.get(url.split("?")[0], headers={"X-SkillGo-Preview-Ticket": ticket}).content == HTML
     download = client.get(path + "/download", headers=headers)
@@ -68,7 +71,7 @@ def test_preview_restrictions(client, report, monkeypatch):
     url = client.post(path + "/preview-url", headers=headers, json={"embed_origin": ORIGIN}).json()["preview_url"]
     base, ticket = url.split("=")
     claims = preview.verify(ticket)
-    assert claims["exp"] - claims["iat"] == 300
+    assert claims["exp"] - claims["iat"] == 15 * 86400
     expired = jwt.encode(dict(claims, exp=1), preview._key(), algorithm="HS256")
     for invalid in ("", ticket + "xxx", expired):
         assert client.get(base + "=" + invalid).status_code == 403
@@ -90,3 +93,19 @@ def test_preview_retention(client, report, user_headers):
         artifact.purged_at = utcnow()
         db.commit()
     assert client.get(url).status_code == 410
+
+
+def test_link_expires_with_job_not_request(client, report, user_headers):
+    _, _, path, _ = report
+    with SessionLocal() as db:
+        job = db.get(WorkflowJob, path.split("/")[-3])
+        finished = utcnow() - timedelta(days=12)
+        job.finished_at = finished
+        db.commit()
+        link = client.post(path + "/preview-url", headers=user_headers).json()
+        claims = preview.verify(link["preview_url"].split("=")[1])
+        assert claims["exp"] == int((finished + timedelta(days=15)).timestamp())
+        job.finished_at = utcnow() - timedelta(days=16)
+        db.commit()
+    assert client.get(link["preview_url"]).status_code == 410
+    assert client.post(path + "/preview-url", headers=user_headers).status_code == 410

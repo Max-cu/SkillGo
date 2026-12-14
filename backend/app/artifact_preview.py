@@ -15,7 +15,7 @@ from .models import Artifact, Endpoint
 from .storage import storage
 
 PATH = "/artifact-preview"
-LIFETIME = timedelta(minutes=5)
+MAX_LIFETIME = timedelta(days=15)
 NO_STORE = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
 
 
@@ -56,13 +56,25 @@ def require_html(artifact: Artifact) -> None:
         raise HTTPException(415, "Only HTML artifacts support inline preview")
 
 
-def issue(artifact: Artifact, endpoint: Endpoint | None, origin: str | None) -> PreviewLink:
+def retention_deadline(finished_at: datetime | None, now: datetime) -> datetime:
+    # SQLite returns naive UTC timestamps, PostgreSQL returns aware ones.
+    start = finished_at or now
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=UTC)
+    cutoff = start + timedelta(days=settings.storage_retention_days)
+    deadline = min(now + MAX_LIFETIME, cutoff).replace(microsecond=0)
+    if deadline <= now:
+        raise HTTPException(410, "Artifact retention period ended", headers=NO_STORE)
+    return deadline
+
+
+def issue(artifact: Artifact, endpoint: Endpoint | None, origin: str | None, *, finished_at: datetime | None) -> PreviewLink:
     require_html(artifact)
     allowed = settings.preview_origins
     if origin and (not endpoint or (allowed and origin not in allowed)):
         raise HTTPException(403, "Preview origin not allowed")
     now = datetime.now(UTC).replace(microsecond=0)
-    expires = now + LIFETIME
+    expires = retention_deadline(finished_at, now)
     ticket = jwt.encode({
         "iss": "skillgo", "aud": "artifact-preview", "iat": now, "exp": expires,
         "sub": artifact.user_id, "job": artifact.job_id, "artifact": artifact.id,
@@ -97,7 +109,8 @@ def render(artifact: Artifact, claims: dict, endpoint: Endpoint | None) -> Respo
     if hashlib.sha256(data).hexdigest() != artifact.sha256:
         raise HTTPException(409, "Artifact changed", headers=NO_STORE)
     ancestor = claims.get("origin") or "'self'"
-    policy = (f"frame-ancestors {ancestor}; sandbox; default-src 'none'; script-src 'none'; "
+    policy = (f"frame-ancestors {ancestor}; sandbox allow-scripts; default-src 'none'; "
+              "script-src 'unsafe-inline'; connect-src 'none'; worker-src 'none'; "
               "base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:")
     return Response(data, media_type="text/html", headers={
         **NO_STORE,
