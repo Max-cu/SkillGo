@@ -28,7 +28,7 @@
 ```bash
 git clone https://github.com/Max-cu/SkillGo.git
 cd SkillGo
-git checkout v1.0.0
+git checkout v1.1.0
 ```
 
 也可从 [GitHub Releases](https://github.com/Max-cu/SkillGo/releases) 下载对应版本的源码包。
