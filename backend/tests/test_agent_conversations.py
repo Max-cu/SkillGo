@@ -3,6 +3,7 @@ import base64
 from dataclasses import replace
 from types import SimpleNamespace
 
+from app.model_gateway import ModelGatewayError
 from app.routers import agent as agent_router
 
 from test_skill_flow import skill_zip
@@ -124,6 +125,30 @@ def test_general_workspace_message_streams_and_persists_the_completed_turn(
     assert [item["role"] for item in detail["messages"]] == ["user", "assistant"]
     assert detail["messages"][1]["content"]["latency_ms"] == 18
     assert detail["messages"][1]["model_name"] == "test-fast-model"
+
+
+def test_failed_replies_preserve_each_transport_commit_boundary(
+    client, user_headers, fake_model_gateway, monkeypatch
+):
+    async def fail_chat(*, messages):
+        raise ModelGatewayError("MODEL_UNAVAILABLE", "offline")
+
+    async def fail_stream(*, messages):
+        yield {"type": "delta", "text": "partial"}
+        raise ModelGatewayError("MODEL_UNAVAILABLE", "offline")
+
+    monkeypatch.setattr(fake_model_gateway, "chat", fail_chat)
+    monkeypatch.setattr(fake_model_gateway, "chat_stream", fail_stream)
+    created = client.post("/api/v1/agent/conversations", headers=user_headers, json={}).json()
+    url = f"/api/v1/agent/conversations/{created['id']}"
+    response = client.post(url + "/messages", headers=user_headers, data={"message": "ordinary"})
+    assert response.status_code == 502
+    assert client.get(url, headers=user_headers).json()["messages"] == []
+
+    response = client.post(url + "/messages/stream", headers=user_headers, data={"message": "stream"})
+    assert [json.loads(line)["type"] for line in response.iter_lines()] == ["delta", "error"]
+    messages = client.get(url, headers=user_headers).json()["messages"]
+    assert [(m["role"], m["content"]["message"]) for m in messages] == [("user", "stream")]
 
 
 def test_general_reply_treats_completed_skill_job_as_verified_platform_history(

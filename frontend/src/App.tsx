@@ -1,27 +1,26 @@
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
-import { Route, Switch } from "wouter";
+import { Route, Switch, useLocation } from "wouter";
 import { AppShell } from "./components";
 import { useAuth } from "./auth";
 import { Navigate } from "./router";
-import { useLocation } from "wouter";
 import type { Role } from "./types";
 
 const DashboardPage = lazy(() => import("./DashboardPage").then((module) => ({ default: module.DashboardPage })));
-const MarketplacePage = lazy(() => import("./pages").then((module) => ({ default: module.MarketplacePage })));
-const SkillDetailPage = lazy(() => import("./pages").then((module) => ({ default: module.SkillDetailPage })));
-const AuthPage = lazy(() => import("./pages").then((module) => ({ default: module.AuthPage })));
-const MySkillsPage = lazy(() => import("./pages").then((module) => ({ default: module.MySkillsPage })));
-const NewSkillPage = lazy(() => import("./pages").then((module) => ({ default: module.NewSkillPage })));
-const WorkflowPage = lazy(() => import("./pages").then((module) => ({ default: module.WorkflowPage })));
-const RunSkillPage = lazy(() => import("./pages").then((module) => ({ default: module.RunSkillPage })));
-const ManageSkillPage = lazy(() => import("./pages").then((module) => ({ default: module.ManageSkillPage })));
-const WorkflowJobsPage = lazy(() => import("./pages").then((module) => ({ default: module.WorkflowJobsPage })));
-const EndpointsPage = lazy(() => import("./pages").then((module) => ({ default: module.EndpointsPage })));
-const ComingSoonPage = lazy(() => import("./pages").then((module) => ({ default: module.ComingSoonPage })));
-const AdminReviewsPage = lazy(() => import("./pages").then((module) => ({ default: module.AdminReviewsPage })));
-const AdminUsersPage = lazy(() => import("./pages").then((module) => ({ default: module.AdminUsersPage })));
-const AdminStoragePage = lazy(() => import("./pages").then((module) => ({ default: module.AdminStoragePage })));
-const ModelSettingsPage = lazy(() => import("./pages").then((module) => ({ default: module.ModelSettingsPage })));
+const MarketplacePage = lazy(() => import("./CatalogPages").then((module) => ({ default: module.MarketplacePage })));
+const SkillDetailPage = lazy(() => import("./CatalogPages").then((module) => ({ default: module.SkillDetailPage })));
+const AuthPage = lazy(() => import("./AuthPage").then((module) => ({ default: module.AuthPage })));
+const MySkillsPage = lazy(() => import("./SkillManagement").then((module) => ({ default: module.MySkillsPage })));
+const NewSkillPage = lazy(() => import("./SkillManagement").then((module) => ({ default: module.NewSkillPage })));
+const WorkflowPage = lazy(() => import("./WorkflowPage").then((module) => ({ default: module.WorkflowPage })));
+const RunSkillPage = lazy(() => import("./RunSkillPage").then((module) => ({ default: module.RunSkillPage })));
+const ManageSkillPage = lazy(() => import("./SkillManagement").then((module) => ({ default: module.ManageSkillPage })));
+const WorkflowJobsPage = lazy(() => import("./WorkflowJobsPage").then((module) => ({ default: module.WorkflowJobsPage })));
+const EndpointsPage = lazy(() => import("./EndpointsPage").then((module) => ({ default: module.EndpointsPage })));
+const ComingSoonPage = lazy(() => import("./EndpointsPage").then((module) => ({ default: module.ComingSoonPage })));
+const AdminReviewsPage = lazy(() => import("./AdminPages").then((module) => ({ default: module.AdminReviewsPage })));
+const AdminUsersPage = lazy(() => import("./AdminPages").then((module) => ({ default: module.AdminUsersPage })));
+const AdminStoragePage = lazy(() => import("./AdminPages").then((module) => ({ default: module.AdminStoragePage })));
+const ModelSettingsPage = lazy(() => import("./ModelSettingsPage").then((module) => ({ default: module.ModelSettingsPage })));
 
 function PageLoading() {
   return <div className="boot-screen"><span /><p>正在加载…</p></div>;

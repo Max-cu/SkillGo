@@ -232,8 +232,21 @@ def require_ready_version(version):
         raise HTTPException(status_code=409, detail='运行环境尚未就绪：' + (binding.environment.error_message or binding.environment.status))
 
 
-def prepare_job_environment(db, versions):
-    envs = [env for v in versions if (env := bind_version_environment(db, v)) is not None]
+def prepare_job_environment(db, versions, *, read_package=None):
+    envs = []
+    for version in versions:
+        # A version uploaded before preparation was enabled has no binding.
+        # Analyze its original ZIP once, just as at upload, including source imports.
+        package = None
+        if (read_package is not None and settings.environment_preparation_enabled
+                and version.environment_binding is None and version.execution_mode == "sandbox_required"):
+            package = read_package(version.package_path)
+            if hashlib.sha256(package).hexdigest() != version.package_sha256:
+                from fastapi import HTTPException
+                raise HTTPException(409, detail="Skill 包与上传记录不一致，无法准备依赖")
+        env = bind_version_environment(db, version, package=package)
+        if env is not None:
+            envs.append(env)
     if not envs:
         return None
     if any(e.status in {'failed', 'revoked'} for e in envs):

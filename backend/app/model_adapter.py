@@ -69,63 +69,64 @@ def _reset_attempt_stats(stats: dict[str, Any]) -> None:
                   "first_progress_ms": None, "progress_events": 0})
 
 
-def _merge_stream_events(events: list[dict[str, Any]]) -> dict[str, Any]:
-    """Merge OpenAI-compatible SSE delta chunks into one non-streamed payload."""
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    tool_calls: dict[int, dict[str, Any]] = {}
-    finish_reason = None
-    model_name = None
-    usage = None
-    for event in events:
+class _StreamReply:
+    """Accumulate fragments in wire order without retaining whole SSE events."""
+
+    def __init__(self):
+        self.content: list[str] = []
+        self.reasoning: list[str] = []
+        self.calls: dict[int, dict[str, Any]] = {}
+        self.finish = None
+        self.model = ""
+        self.usage = {}
+
+    def add(self, event: dict) -> None:
         if isinstance(event.get("model"), str):
-            model_name = event["model"]
-        candidate_usage = event.get("usage")
-        if isinstance(candidate_usage, dict):
-            usage = candidate_usage
+            self.model = event["model"]
+        if isinstance(event.get("usage"), dict):
+            self.usage = event["usage"]
         choices = event.get("choices")
-        if not isinstance(choices, list) or not choices:
-            continue
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return
         choice = choices[0]
-        if not isinstance(choice, dict):
-            continue
         if isinstance(choice.get("finish_reason"), str):
-            finish_reason = choice["finish_reason"]
+            self.finish = choice["finish_reason"]
         delta = choice.get("delta")
         if not isinstance(delta, dict):
-            continue
-        if isinstance(delta.get("content"), str):
-            content_parts.append(delta["content"])
-        if isinstance(delta.get("reasoning_content"), str):
-            reasoning_parts.append(delta["reasoning_content"])
+            return
+        for key, parts in (("content", self.content), ("reasoning_content", self.reasoning)):
+            if isinstance(delta.get(key), str):
+                parts.append(delta[key])
         for call in delta.get("tool_calls") or ():
             if not isinstance(call, dict):
                 continue
             index = call.get("index")
             if not isinstance(index, int) or index < 0:
-                index = len(tool_calls)
-            slot = tool_calls.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                index = len(self.calls)
+            if index not in self.calls:
+                self.calls[index] = {"id": f"call_{index}", "name": [], "arguments": []}
+            slot = self.calls[index]
             if isinstance(call.get("id"), str) and call["id"]:
                 slot["id"] = call["id"]
             function = call.get("function")
             if isinstance(function, dict):
-                if isinstance(function.get("name"), str):
-                    slot["function"]["name"] += function["name"]
-                if isinstance(function.get("arguments"), str):
-                    slot["function"]["arguments"] += function["arguments"]
-    message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts) or None}
-    if reasoning_parts:
-        message["reasoning_content"] = "".join(reasoning_parts)
-    if tool_calls:
-        message["tool_calls"] = [
-            {"id": slot["id"] or f"call_{index}", "type": slot["type"], "function": slot["function"]}
-            for index, slot in sorted(tool_calls.items())
-        ]
-    return {
-        "model": model_name or "",
-        "choices": [{"index": 0, "finish_reason": finish_reason, "message": message}],
-        "usage": usage or {},
-    }
+                for key in ("name", "arguments"):
+                    if isinstance(function.get(key), str):
+                        slot[key].append(function[key])
+
+    def payload(self) -> dict:
+        message = {"role": "assistant", "content": "".join(self.content) or None}
+        if self.reasoning:
+            message["reasoning_content"] = "".join(self.reasoning)
+        if self.calls:
+            message["tool_calls"] = [
+                {"id": slot["id"], "type": "function",
+                 "function": {key: "".join(slot[key]) for key in ("name", "arguments")}}
+                for _, slot in sorted(self.calls.items())
+            ]
+        return {"model": self.model,
+                "choices": [{"index": 0, "finish_reason": self.finish, "message": message}],
+                "usage": self.usage}
 
 
 class _ProgressBudget:
@@ -180,7 +181,7 @@ def _has_generation_progress(event):
 
 
 async def _consume_sse(lines, *, progress, request_started, stats):
-    events = []
+    reply = _StreamReply()
     while True:
         try:
             line = await progress.wait(lines.__anext__)
@@ -205,10 +206,10 @@ async def _consume_sse(lines, *, progress, request_started, stats):
         except (ValueError, TypeError, AttributeError) as exc:
             raise httpx.RemoteProtocolError('Invalid model SSE event') from exc
         stats["chunks"] += 1
-        events.append(event)
+        reply.add(event)
         if meaningful:
             progress.advance()
-    return events
+    return reply.payload()
 
 
 async def _streamed_attempt(
@@ -249,13 +250,12 @@ async def _streamed_attempt(
             stats["bytes"] += len(raw)
             stats["first_chunk_ms"] = round((time.monotonic() - attempt_started) * 1000)
             return response
-        events = await _consume_sse(
+        payload = await _consume_sse(
             response.aiter_lines(),
             progress=progress,
             request_started=attempt_started,
             stats=stats,
         )
-        payload = _merge_stream_events(events)
         if not stats.get("done") and payload["choices"][0]["finish_reason"] is None:
             raise httpx.RemoteProtocolError('Model stream ended without finish_reason or [DONE]')
         final = httpx.Response(

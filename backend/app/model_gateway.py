@@ -63,7 +63,8 @@ async def _post_model_reply(connection: ModelConnection, url: str, *, headers: d
         record["duration_ms"] = round((time.perf_counter() - started) * 1000)
     record.update(http_status=response.status_code, outcome="accepted")
     transport = response.extensions.get("model_transport") or {}
-    for key, field in (("attempts", "transport_attempts"), ("first_chunk_ms", "first_chunk_ms")):
+    for key, field in (("attempts", "transport_attempts"), ("first_chunk_ms", "first_chunk_ms"),
+                       ("first_progress_ms", "first_progress_ms")):
         if type(transport.get(key)) is int:
             record[field] = transport[key]
     return response
@@ -638,9 +639,16 @@ class OpenAICompatibleGateway:
         self._native_tools_available = self.connection.native_tools
         self.agent_tools = SANDBOX_AGENT_TOOLS
 
-    def without_plan_tool(self) -> "OpenAICompatibleGateway":
+    def for_sandbox(self, *, plan_required: bool, fixed: bool, workflows: bool,
+                    single_skill: bool = False, upgrades: bool = True) -> "OpenAICompatibleGateway":
+        """Keep the schema stable across a job and local to this request chain."""
+        unavailable = {name for name, enabled in (
+            ("update_plan", plan_required), ("run_fixed_skill", fixed), ("run_skill_workflow", workflows),
+            ("read_skill", not single_skill), ("complete_skill", not single_skill),
+            ("request_capability", upgrades), ("request_python_dependencies", upgrades),
+        ) if not enabled}
         gateway = copy(self)
-        gateway.agent_tools = [tool for tool in self.agent_tools if tool["function"]["name"] != "update_plan"]
+        gateway.agent_tools = [tool for tool in self.agent_tools if tool["function"]["name"] not in unavailable]
         return gateway
 
     @property
@@ -1588,7 +1596,10 @@ def _parse_agent_tool_response(
     sent back unchanged on every following request, so the worker stores the native
     assistant message instead of reconstructing it from the action alone.
     """
-    message = payload["choices"][0]["message"]
+    choice = payload["choices"][0]
+    if choice.get("finish_reason") in ("length", "content_filter"):
+        raise _ReplyFormatError("incomplete native tool turn; return fewer complete calls")
+    message = choice["message"]
     if not isinstance(message, dict):
         raise _ReplyFormatError("model message must be an object")
     tool_calls = message.get("tool_calls")
@@ -1602,13 +1613,17 @@ def _parse_agent_tool_response(
 
     allowed_names = {item["function"]["name"] for item in SANDBOX_AGENT_TOOLS}
     parsed_calls: list[AgentToolCall] = []
+    seen_ids: set[str] = set()
     for position, tool_call in enumerate(tool_calls, start=1):
         if not isinstance(tool_call, dict):
             raise _ReplyFormatError("tool call must be an object")
         tool_call_id = tool_call.get("id")
         function = tool_call.get("function")
-        if not isinstance(tool_call_id, str) or not tool_call_id:
+        if not isinstance(tool_call_id, str) or not tool_call_id.strip():
             raise _ReplyFormatError("tool call id is missing")
+        if tool_call_id in seen_ids:
+            raise _ReplyFormatError("duplicate tool call id in one turn; use a unique id per call")
+        seen_ids.add(tool_call_id)
         if not isinstance(function, dict):
             raise _ReplyFormatError("tool call function must be an object")
         name = function.get("name")

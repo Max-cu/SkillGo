@@ -46,6 +46,7 @@ _SIZE_LIMIT_MARKERS = (
     'Duplicate or oversized snapshot',
     'Task snapshot workspace exceeds limits',
     'Task snapshot exceeds size limit',
+    'Agent snapshot state exceeds 16 MiB',
 )
 
 
@@ -86,9 +87,38 @@ def _file_signature(path, user_id, job_id):
     return mac.hexdigest()
 
 
+def bounded_snapshot_state(state, budget):
+    """Keep the original instructions and a contiguous suffix of whole turns.
+
+    The active run retains its source history. A snapshot never cuts through
+    an assistant/tool group, and the latest turn is always mandatory.
+    """
+    messages = state.get('messages', [])
+    if len(messages) < 4:
+        return state
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
+
+    prefix = messages[:2]
+    used = size(prefix)
+    start = end = len(messages)
+    for position in range(len(messages) - 1, 1, -1):
+        if messages[position].get('role') != 'assistant' and position != 2:
+            continue
+        used += size(messages[position:end])
+        if used > budget and end != len(messages):
+            break
+        start = end = position
+    if start <= 2:
+        return state
+    return {**state, 'messages': prefix + messages[start:],
+            'omitted_history_messages': state.get('omitted_history_messages', 0) + start - 2}
+
+
 def write_bundle(job, files, modes, directories, state, image):
     if sum(len(data) for data in files.values()) > MAX_BYTES:
         raise ValueError('Task snapshot workspace exceeds limits')
+    state = bounded_snapshot_state(state, MAX_STATE // 2)
     encoded = json.dumps({'schema': 1, 'user_id': job.user_id, 'job_id': job.id,
         'image': image, 'network': bool(job.network_enabled), 'state': state,
         'modes': modes, 'directories': directories,

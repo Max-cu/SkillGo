@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 from pathlib import Path
 
 from .skill_metadata import parse_skill_frontmatter
@@ -57,14 +58,75 @@ def resolve_capabilities(providers: dict) -> list[str]:
                   if any(all(providers.get(key, {}).get("available") is True for key in group) for group in groups))
 
 
+def _requested(skill_contexts):
+    return sorted({cap for ctx in skill_contexts
+                   for key in ('declared_capabilities', 'inferred_capabilities', 'prepared_capabilities')
+                   for cap in ctx.get('runtime_requirements', {}).get(key, [])})
+
+
+def _providers(requested):
+    return sorted({p for cap in requested for group in CAPABILITIES.get(cap, []) for p in group})
+
+
+_INVENTORY_FIELDS = ('schema_version', 'image_id', 'python', 'architecture', 'providers', 'python_distributions')
+
+
+def probe_receipt(inventory, spec):
+    """Detect stale or incomplete build output. This is not an execution permission."""
+    values = {k: inventory.get(k) for k in _INVENTORY_FIELDS}
+    values.update(catalog=CATALOG_VERSION, spec=spec)
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def reuse_image_probe(sandbox, skill_contexts, prepared):
+    """Reuse only a complete image probe in a fresh, immutable, single-Skill sandbox."""
+    if len(skill_contexts) != 1 or prepared is None or prepared.status != 'ready':
+        return None
+    attrs = getattr(getattr(sandbox, "container", None), "attrs", None) or {}
+    image = attrs.get("Image")
+    if (not image or image != prepared.image_id or not (attrs.get("HostConfig") or {}).get("ReadonlyRootfs")
+            or any(m.get("Destination") not in ("/workspace", "/tmp") for m in attrs.get("Mounts", []))):
+        return None
+    spec, inventory = prepared.spec, prepared.inventory or {}
+    if (not isinstance(spec, dict) or not all(k in inventory for k in _INVENTORY_FIELDS)
+            or inventory.get("image_id") != image or inventory.get("schema_version") != 1
+            or inventory.get("cleanup_requested") or not inventory.get("probe_receipt")
+            or inventory["probe_receipt"] != probe_receipt(inventory, spec)):
+        return None
+    from .environment_preparation import environment_spec
+    from .python_dependencies import requirements_satisfied
+    try:
+        expected = environment_spec(spec['capabilities'], spec['base_image'], layout=spec.get('layout'),
+                                    python_requirements=spec.get('python_requirements'),
+                                    python_imports=spec.get('python_imports'))
+        if (expected != spec or not isinstance(inventory.get("python_distributions"), dict)
+                or not requirements_satisfied(spec.get("python_requirements", []), inventory)
+                or (spec.get("python_imports") and not inventory.get("python_imports_verified"))):
+            return None
+    except (KeyError, ValueError, TypeError):
+        return None
+    requested = _requested(skill_contexts)
+    providers = inventory.get("providers")
+    if not isinstance(providers, dict) or not set(requested).issubset(spec["capabilities"]):
+        return None
+    chosen = _providers(requested)
+    if any(not isinstance(providers.get(k), dict) or type(providers[k].get('available')) is not bool
+           for k in chosen):
+        return None
+    selected = {k: providers[k] for k in chosen}
+    if not set(requested).issubset(resolve_capabilities(selected)):
+        return None
+    payload = {k: inventory[k] for k in _INVENTORY_FIELDS if k != "providers"}
+    payload.update(providers=selected, probe_source="prepared_image")
+    return _for_task(deepcopy(payload), sandbox, skill_contexts, requested)
+
+
 async def preflight_environment(sandbox, skill_contexts: list[dict]) -> dict:
     # -I excludes workspace/PYTHONPATH packages; only the platform image is probed.
     script = Path(__file__).with_name("environment_probe.py").read_text(encoding="utf-8")
-    requested = sorted({cap for ctx in skill_contexts
-                        for key in ('declared_capabilities', 'inferred_capabilities', 'prepared_capabilities')
-                        for cap in ctx.get('runtime_requirements', {}).get(key, [])})
+    requested = _requested(skill_contexts)
     if skill_contexts:
-        providers = sorted({p for cap in requested for group in CAPABILITIES.get(cap, []) for p in group})
+        providers = _providers(requested)
         script = 'SELECTED_PROVIDERS=' + repr(providers) + '\n' + script
     result = await sandbox.command(["python3", "-I", "-c", script], cwd="/workspace", timeout_seconds=90, allow_large_arguments=True)
     try:
@@ -76,6 +138,10 @@ async def preflight_environment(sandbox, skill_contexts: list[dict]) -> dict:
             raise ValueError("Invalid environment probe")
     except (ValueError, TypeError, AttributeError) as exc:
         raise SandboxRuntimeError("SANDBOX_ENVIRONMENT_PROBE_FAILED", "Could not verify the platform runtime environment") from exc
+    return _for_task(payload, sandbox, skill_contexts, requested)
+
+
+def _for_task(payload, sandbox, skill_contexts, requested):
     payload["catalog_version"] = CATALOG_VERSION
     container = getattr(sandbox, "container", None)
     payload["image_id"] = (getattr(container, "attrs", {}) or {}).get("Image")

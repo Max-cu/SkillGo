@@ -1,0 +1,1033 @@
+{
+  "current": {
+    "failed-30000": {
+      "bytes": 0,
+      "error": "",
+      "excerpt": "",
+      "replies": [
+        {
+          "ok": false,
+          "exit_code": 1,
+          "error_code": "SANDBOX_COMMAND_NONZERO_EXIT"
+        },
+        {
+          "ok": false,
+          "skipped": true,
+          "error_code": "PRIOR_TOOL_FAILED"
+        }
+      ],
+      "calls": [
+        "prepare"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 18517,
+              "uncompressed_minimum_tokens": 18517,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 16469,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 0,
+              "indexed_result_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "failed",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1,
+            "error_code": "SANDBOX_COMMAND_NONZERO_EXIT"
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "6",
+          "status": "skipped",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 2,
+            "skipped": true,
+            "error_code": "PRIOR_TOOL_FAILED"
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "7",
+          "status": "running",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 444,
+              "latest_exchange_estimated_tokens": 628,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 17202,
+              "uncompressed_minimum_tokens": 17202,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 17275,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 1,
+              "indexed_result_count": 0,
+              "retained_observation_count": 1,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        }
+      ]
+    },
+    "invalid-30000": {
+      "bytes": 0,
+      "error": "",
+      "excerpt": "",
+      "replies": [
+        {
+          "ok": false,
+          "error_code": "SANDBOX_ACTION_INVALID"
+        },
+        {
+          "ok": false,
+          "error_code": "SANDBOX_ACTION_INVALID"
+        }
+      ],
+      "calls": [],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 18517,
+              "uncompressed_minimum_tokens": 18517,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 16469,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 0,
+              "indexed_result_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "failed",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1,
+            "error_code": "SANDBOX_ACTION_INVALID"
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "6",
+          "status": "failed",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 2,
+            "error_code": "SANDBOX_ACTION_INVALID"
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "7",
+          "status": "running",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 389,
+              "latest_exchange_estimated_tokens": 473,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 16941,
+              "uncompressed_minimum_tokens": 16941,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 17065,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 1,
+              "indexed_result_count": 0,
+              "retained_observation_count": 2,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        }
+      ]
+    },
+    "prepared-48000": {
+      "probes": 0,
+      "scans": 0,
+      "calls": [
+        "scripts/report.py"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "9",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 48000,
+              "pinned_estimated_tokens": 6482,
+              "state_estimated_tokens": 263,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 19367,
+              "uncompressed_minimum_tokens": 19367,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 17319,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 0,
+              "indexed_result_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "10",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "11",
+          "status": "succeeded",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 48000,
+              "pinned_estimated_tokens": 6482,
+              "state_estimated_tokens": 336,
+              "latest_exchange_estimated_tokens": 204,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 17522,
+              "uncompressed_minimum_tokens": 17522,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 17596,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 1,
+              "indexed_result_count": 0,
+              "retained_observation_count": 1,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "12",
+          "status": "succeeded",
+          "data": {
+            "tool": "finish",
+            "turn": 2,
+            "operation": 2
+          }
+        }
+      ],
+      "inventory_in_prompt": false
+    },
+    "recall-22000": {
+      "bytes": 47044,
+      "error": "",
+      "excerpt": "ance=02090   reconcile=OK\\nrow 0419   account=70419   balance=02095   reconcile=OK\\nrow 0420   account=70420   balance=02100   reconcile=REVIEW\\nrow 0421   account=70421   balance=02105   reconcile=OK\\nrow 0422   account=70422   balance=02110   reconcile=OK\\nrow 0423   account=70423   balance=02115   reconcile=OK\\nrow ",
+      "replies": [
+        {
+          "ok": true,
+          "historical": true,
+          "source_operation": 1
+        }
+      ],
+      "calls": [
+        "prepare"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 22000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 18517,
+              "uncompressed_minimum_tokens": 18517,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 16469,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 0,
+              "indexed_result_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "6",
+          "status": "succeeded",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 22000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 313,
+              "latest_exchange_estimated_tokens": 1309,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 17777,
+              "uncompressed_minimum_tokens": 40992,
+              "recalled_output_excerpts": 1,
+              "output_tokens_recovered": 23215,
+              "request_estimated_tokens": 17825,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 1,
+              "indexed_result_count": 0,
+              "retained_observation_count": 1,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "7",
+          "status": "succeeded",
+          "data": {
+            "tool": "recall_result",
+            "turn": 2,
+            "operation": 2
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "8",
+          "status": "running",
+          "data": {
+            "turn": 3,
+            "context_budget": {
+              "input_budget_tokens": 22000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 404,
+              "latest_exchange_estimated_tokens": 438,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 16906,
+              "uncompressed_minimum_tokens": 16906,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 17046,
+              "dropped_exchange_count": 1,
+              "retained_exchange_count": 1,
+              "indexed_result_count": 1,
+              "retained_observation_count": 2,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        }
+      ]
+    },
+    "recall-30000": {
+      "bytes": 47044,
+      "error": "",
+      "excerpt": "ance=02090   reconcile=OK\\nrow 0419   account=70419   balance=02095   reconcile=OK\\nrow 0420   account=70420   balance=02100   reconcile=REVIEW\\nrow 0421   account=70421   balance=02105   reconcile=OK\\nrow 0422   account=70422   balance=02110   reconcile=OK\\nrow 0423   account=70423   balance=02115   reconcile=OK\\nrow ",
+      "replies": [
+        {
+          "ok": true,
+          "historical": true,
+          "source_operation": 1
+        }
+      ],
+      "calls": [
+        "prepare"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 18517,
+              "uncompressed_minimum_tokens": 18517,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 16469,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 0,
+              "indexed_result_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "6",
+          "status": "succeeded",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 313,
+              "latest_exchange_estimated_tokens": 1309,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 17777,
+              "uncompressed_minimum_tokens": 40992,
+              "recalled_output_excerpts": 1,
+              "output_tokens_recovered": 23215,
+              "request_estimated_tokens": 17825,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 1,
+              "indexed_result_count": 0,
+              "retained_observation_count": 1,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "7",
+          "status": "succeeded",
+          "data": {
+            "tool": "recall_result",
+            "turn": 2,
+            "operation": 2
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "8",
+          "status": "running",
+          "data": {
+            "turn": 3,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 404,
+              "latest_exchange_estimated_tokens": 438,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 16906,
+              "uncompressed_minimum_tokens": 16906,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 17046,
+              "dropped_exchange_count": 1,
+              "retained_exchange_count": 1,
+              "indexed_result_count": 1,
+              "retained_observation_count": 2,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        }
+      ]
+    },
+    "recall-48000": {
+      "bytes": 47044,
+      "error": "",
+      "excerpt": "",
+      "replies": [
+        {
+          "exit_code": 0
+        }
+      ],
+      "calls": [
+        "prepare"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 48000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 18517,
+              "uncompressed_minimum_tokens": 18517,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 16469,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 0,
+              "indexed_result_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "6",
+          "status": "running",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 48000,
+              "pinned_estimated_tokens": 5630,
+              "state_estimated_tokens": 313,
+              "latest_exchange_estimated_tokens": 24524,
+              "tool_schema_estimated_tokens": 10575,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 40992,
+              "uncompressed_minimum_tokens": 40992,
+              "recalled_output_excerpts": 0,
+              "output_tokens_recovered": 0,
+              "request_estimated_tokens": 41040,
+              "dropped_exchange_count": 0,
+              "retained_exchange_count": 1,
+              "indexed_result_count": 0,
+              "retained_observation_count": 1,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        }
+      ]
+    }
+  },
+  "7b61c62": {
+    "failed-30000": {
+      "bytes": 0,
+      "error": "",
+      "excerpt": "",
+      "replies": [
+        {
+          "ok": false,
+          "exit_code": 1,
+          "error_code": "SANDBOX_COMMAND_NONZERO_EXIT"
+        },
+        {
+          "exit_code": 0
+        }
+      ],
+      "calls": [
+        "prepare",
+        "export"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 20061,
+              "request_estimated_tokens": 18013,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "failed",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1,
+            "error_code": "SANDBOX_COMMAND_NONZERO_EXIT"
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "6",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 2
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "7",
+          "status": "running",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 493,
+              "latest_exchange_estimated_tokens": 559,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 18677,
+              "request_estimated_tokens": 18799,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 2,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        }
+      ]
+    },
+    "invalid-30000": {
+      "bytes": 0,
+      "error": "",
+      "excerpt": "",
+      "replies": [
+        {
+          "exit_code": 0
+        },
+        {
+          "ok": false,
+          "error_code": "SANDBOX_ACTION_INVALID"
+        }
+      ],
+      "calls": [
+        "prepare"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 20061,
+              "request_estimated_tokens": 18013,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "6",
+          "status": "failed",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 2,
+            "error_code": "SANDBOX_ACTION_INVALID"
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "7",
+          "status": "running",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 375,
+              "latest_exchange_estimated_tokens": 361,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 18373,
+              "request_estimated_tokens": 18484,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 2,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        }
+      ]
+    },
+    "prepared-48000": {
+      "probes": 1,
+      "scans": 1,
+      "calls": [
+        "scripts/report.py"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "9",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 48000,
+              "pinned_estimated_tokens": 9168,
+              "state_estimated_tokens": 263,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 23627,
+              "request_estimated_tokens": 21579,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "10",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "11",
+          "status": "succeeded",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 48000,
+              "pinned_estimated_tokens": 9168,
+              "state_estimated_tokens": 336,
+              "latest_exchange_estimated_tokens": 204,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 21783,
+              "request_estimated_tokens": 21856,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 1,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "12",
+          "status": "succeeded",
+          "data": {
+            "tool": "finish",
+            "turn": 2,
+            "operation": 2
+          }
+        }
+      ],
+      "inventory_in_prompt": true
+    },
+    "recall-22000": {
+      "bytes": 47044,
+      "error": "AGENT_CONTEXT_LIMIT",
+      "excerpt": "",
+      "replies": [],
+      "calls": [
+        "prepare"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 22000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 20061,
+              "request_estimated_tokens": 18013,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "6",
+          "status": "failed",
+          "data": {
+            "turn": 2,
+            "error_code": "AGENT_CONTEXT_LIMIT",
+            "context_budget": {
+              "input_budget_tokens": 22000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 24524,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 42536
+            }
+          }
+        }
+      ]
+    },
+    "recall-30000": {
+      "bytes": 47044,
+      "error": "AGENT_CONTEXT_LIMIT",
+      "excerpt": "",
+      "replies": [],
+      "calls": [
+        "prepare"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 20061,
+              "request_estimated_tokens": 18013,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "6",
+          "status": "failed",
+          "data": {
+            "turn": 2,
+            "error_code": "AGENT_CONTEXT_LIMIT",
+            "context_budget": {
+              "input_budget_tokens": 30000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 24524,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 42536
+            }
+          }
+        }
+      ]
+    },
+    "recall-48000": {
+      "bytes": 47044,
+      "error": "",
+      "excerpt": "",
+      "replies": [
+        {
+          "exit_code": 0
+        }
+      ],
+      "calls": [
+        "prepare"
+      ],
+      "events": [
+        {
+          "event_type": "reasoning",
+          "id": "4",
+          "status": "succeeded",
+          "data": {
+            "turn": 1,
+            "context_budget": {
+              "input_budget_tokens": 48000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 265,
+              "latest_exchange_estimated_tokens": 0,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 2048,
+              "minimum_required_tokens": 20061,
+              "request_estimated_tokens": 18013,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 0,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        },
+        {
+          "event_type": "tool",
+          "id": "5",
+          "status": "succeeded",
+          "data": {
+            "tool": "command",
+            "turn": 1,
+            "operation": 1
+          }
+        },
+        {
+          "event_type": "reasoning",
+          "id": "6",
+          "status": "running",
+          "data": {
+            "turn": 2,
+            "context_budget": {
+              "input_budget_tokens": 48000,
+              "pinned_estimated_tokens": 5600,
+              "state_estimated_tokens": 313,
+              "latest_exchange_estimated_tokens": 24524,
+              "tool_schema_estimated_tokens": 12149,
+              "initial_exchange_reserve_tokens": 0,
+              "minimum_required_tokens": 42536,
+              "request_estimated_tokens": 42584,
+              "dropped_exchange_count": 0,
+              "retained_observation_count": 1,
+              "reference_duplicate_copies_removed": 0,
+              "reference_duplicate_chars_removed": 0
+            }
+          }
+        }
+      ]
+    }
+  }
+}

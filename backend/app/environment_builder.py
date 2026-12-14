@@ -244,7 +244,7 @@ def python_build_requirements(spec):
 
 
 def probe_environment(client, image_id, spec, attempt, deadline):
-    from .environment_capabilities import resolve_capabilities
+    from .environment_capabilities import probe_receipt, resolve_capabilities
 
     probe = Path(__file__).with_name('environment_probe.py').read_text(encoding='utf-8')
     checks = '\n'.join(EXTENSIONS[cap]['probe'] for cap in spec['capabilities'] if cap in EXTENSIONS)
@@ -263,6 +263,7 @@ def probe_environment(client, image_id, spec, attempt, deadline):
             raise ValueError('Capability probes failed: ' + ', '.join(sorted(missing)))
         inventory.update(capabilities=sorted(supported), image_id=image_id,
                          environment_layout=spec.get('layout', 'legacy'), requested_capabilities=spec['capabilities'])
+        inventory["probe_receipt"] = probe_receipt(inventory, spec)
         return inventory
     finally:
         try:

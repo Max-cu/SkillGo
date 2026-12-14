@@ -22,11 +22,13 @@ from .durable_checkpoint import (
 )
 
 from .agent_kernel import AgentSession, ToolCallContext, ToolPipeline
-from .agent_protocol import build_execution_protocol
+from .agent_bootstrap import refresh_environment, restored_memory, staged_files, task_environment, task_prefix
 from .agent_policy import AgentExecutionState, PRE_PLAN_INSPECTION_HINT, action_fingerprint, is_reference_path
-from .agent_context import project_context, estimate_tokens
+from .agent_context import ExchangeIndex, estimate_tokens, project_context
+from .result_memory import recall_result
 from .context_observation import safe_observe_context, provider_usage
-from .skill_phase_contracts import stage_contracts, available_reference_paths, expand_reference_actions
+from .skill_phase_contracts import stage_contracts, available_reference_paths, expand_reference_actions, reference_payloads
+from .stage_context import StageContext
 from .workflow_tools import run_verifier, snapshot_step_files, effective_instruction
 from .artifact_collection import receive_declared_artifacts, delivery_only_job
 from .workflow_delivery import (
@@ -48,6 +50,8 @@ from .sandbox_tool_registry import (
     BINARY_DOCUMENT_SUFFIXES,
     validate_agent_action as _validate_agent_action,
     normalize_agent_action,
+    validate_native_group,
+    TOOL_NAMES,
 )
 from .workflow_execution import add_job_event, set_step
 from .failure_diagnostics import (
@@ -124,6 +128,9 @@ def _safe_tool_event(action_name: str, action: dict[str, Any]) -> tuple[str, str
     path = str(action.get("path") or "")[:500]
     if action_name in {'request_capability', 'request_python_dependencies'}:
         return '准备运行能力', str(action.get('capability', '')), {'tool': action_name, 'capability': action.get('capability')}
+    if action_name == "recall_result":
+        operation = action.get("operation")
+        return "查阅历史结果", f"工具操作 {operation}", {"tool": action_name, "source_operation": operation}
     if action_name == "read_skill":
         index = int(action.get("skill_index") or 0)
         return "读取 Skill 指南", f"正在加载第 {index} 个 Skill 的完整执行说明", {"tool": action_name, "skill_index": index}
@@ -319,52 +326,10 @@ def _agent_messages(
     job: WorkflowJob,
     skill_contexts: list[dict[str, Any]],
     file_tree: list[dict],
+    contracts: list[dict] | None = None,
 ) -> list[dict[str, Any]]:
-    primary_root = str(skill_contexts[0]["root"])
-    system = build_execution_protocol(job, skill_contexts, delivery_only=delivery_only_job(job))
-    user = json.dumps(
-        {
-            "job_instruction": job.instruction.strip() or "协调执行所选 Skill，并交付它们承诺的最终产物。",
-            "confirmed_context": (getattr(getattr(job, "memory", None), "data", None) or {}).get("context", []),
-            "clarifications": (getattr(getattr(job, "memory", None), "data", None) or {}).get("answers", []),
-            "structured_message": getattr(
-                job,
-                "message_content",
-                [{"type": "text", "text": job.instruction}],
-            ),
-            "routing_mode": getattr(job, "routing_mode", "legacy"),
-            "input_files": [
-                {
-                    "path": f"/workspace/input/{item.filename}",
-                    "size_bytes": item.size_bytes,
-                    "platform_attachment_analysis": (
-                        getattr(item, "extracted_text", None) or ""
-                    )[:20_000]
-                    if getattr(item, "analysis_mode", None)
-                    else None,
-                    "analysis_mode": getattr(item, "analysis_mode", None),
-                    "analysis_status": getattr(item, "analysis_status", None),
-                }
-                for item in job.input_files
-            ],
-            "selected_skills": [
-                {
-                    "name": item["name"],
-                    "version": item["version"],
-                    "root": item["root"],
-                    "runtime_requirements": item["runtime_requirements"],
-                    "execution_mode": "fixed" if item.get("fixed_execution") else "agent",
-                    "stage_contracts": stage_contracts(item),
-                }
-                for item in skill_contexts
-            ],
-            "primary_skill_root": primary_root,
-            "runtime_environment": (job.memory.data or {}).get('environment') if getattr(job, 'memory', None) else None,
-            "initial_file_tree": file_tree,
-        },
-        ensure_ascii=False,
-    )
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    return task_prefix(job, skill_contexts, file_tree,
+                       delivery_only=delivery_only_job(job), contracts=contracts)
 
 
 def _trim_messages(messages: list[dict[str, Any]], execution_checkpoint: str | None = None) -> list[dict[str, Any]]:
@@ -535,6 +500,34 @@ async def _append_tool_result_with_offload(
     return payload
 
 
+async def _complete_reference(reader, path, window):
+    """Fetch measured, non-overlapping read-only windows in groups of three."""
+    total = window['total_chars']
+    start = len(window['content'])
+    pages = [window['content']]
+    if not start or start >= total:
+        raise SandboxRuntimeError('SANDBOX_READ_FAILED', 'Invalid initial reference window')
+    offsets = range(start, total, 30_000)
+    for i in range(0, len(offsets), 3):
+        group = offsets[i:i+3]
+        # Join all outstanding reads on error. Commit nothing until every
+        # window is consistent and the final window proves EOF.
+        results = await asyncio.gather(
+            *(reader(path, offset=pos, limit=min(30_000, total-pos)) for pos in group),
+            return_exceptions=True,
+        )
+        for pos, page in zip(group, results, strict=True):
+            if isinstance(page, BaseException):
+                raise page
+            end = min(pos + 30_000, total)
+            if (page.get('offset') != pos or page.get('path') != path or page.get('ok') is False
+                    or page.get('total_chars') != total or not isinstance(page.get('content'), str)
+                    or len(page['content']) != end - pos or page.get('eof') is not (end == total)):
+                raise SandboxRuntimeError('SANDBOX_READ_FAILED', 'Reference changed during paginated read')
+            pages.append(page['content'])
+    return ''.join(pages)
+
+
 async def _read_file_payload(sandbox, state, path, roots, *, offset, limit, complete_reference=False,
                              max_complete_chars=60_000):
     """Read text with explicit completeness; auto-finish bounded static refs."""
@@ -549,14 +542,7 @@ async def _read_file_payload(sandbox, state, path, roots, *, offset, limit, comp
         total = window['total_chars']
         if (complete_reference and is_reference_path(path, roots)
                 and offset == 0 and not window['eof'] and total <= max_complete_chars):
-            content = window['content']
-            while len(content) < total:
-                tail = await reader(path, offset=len(content), limit=min(30_000, total-len(content)))
-                if tail['total_chars'] != total or not tail['content']:
-                    raise SandboxRuntimeError('SANDBOX_READ_FAILED', 'Reference changed during paginated read')
-                content += tail['content']
-            if not tail['eof'] or len(content) != total:
-                raise SandboxRuntimeError('SANDBOX_READ_FAILED', 'Reference changed during paginated read')
+            content = await _complete_reference(reader, path, window)
             window = {**window, 'content': content,
                       'limit': total, 'requested_limit': limit,
                       'returned_chars': total, 'eof': True, 'complete': True,
@@ -599,20 +585,9 @@ def _observation_in_context(payload: object, messages: list[dict[str, Any]]) -> 
             body = json.loads(content)
         except ValueError:
             continue
-        if not isinstance(body, dict) or body.get('tool_result') not in {'read_file', 'read_files', 'run_skill_workflow'}:
-            continue
-        result = body.get('payload')
-        if not isinstance(result, dict):
-            continue
-        candidates = [result]
-        children = result.get('results')
-        phases = result.get('phase_references')
-        candidates.extend(item.get('payload') for item in (children if isinstance(children, list) else [])
-                          if isinstance(item, dict) and item.get('tool') == 'read_file')
-        candidates.extend(phases if isinstance(phases, list) else [])
-        if any(isinstance(item, dict) and item.get('ok') is not False
+        if any(item.get('ok') is not False
                and item.get('path') == payload.get('path')
-               and item.get('content') == payload['content'] for item in candidates):
+               and item.get('content') == payload['content'] for item in reference_payloads(body)):
             return True
     return False
 
@@ -638,7 +613,10 @@ async def _run_agent_loop(
         for context in skill_contexts
         if context.get("extract_root")
     }
-    contracts = [stage_contracts(context) for context in skill_contexts]
+    single_flow = len(skill_contexts) == 1 and bool(getattr(job, 'follow_skill_flow', False))
+    handoffs = {} if single_flow else None
+    contracts = [stage_contracts(context, handoffs=handoffs) for context in skill_contexts]
+    stages = StageContext(skill_root, contracts[0]['groups'], handoffs) if handoffs else None
     required_reference_paths = {path for contract in contracts for path in contract['required']
                                 if is_reference_path(path, reference_roots)}
     # For fresh runs the workspace listing seeds the model's context. Resumed
@@ -664,7 +642,7 @@ async def _run_agent_loop(
     db.commit()
     execution_state = AgentExecutionState(
         skill_count=len(skill_contexts),
-        plan_required=not (len(skill_contexts) == 1 and bool(getattr(job, "follow_skill_flow", False))),
+        plan_required=not single_flow,
         # Explicit user references remain ordered; automatic tasks use the plan dependencies.
         ordered_skills=len(skill_contexts) > 1 and job.routing_mode != "automatic",
         loaded_skills={1} if len(skill_contexts) == 1 else set(),
@@ -704,7 +682,7 @@ async def _run_agent_loop(
         expected_versions = [(x['skill_version_id']) for x in job.selected_skills]
         if resume['versions'] != expected_versions or resume['model_name'] != job.model_name:
             raise SandboxRuntimeError('CHECKPOINT_CONFIGURATION_CHANGED', 'Skill/model selection changed since snapshot')
-        messages = resume['messages']
+        messages = list(resume['messages'])
         execution_state = state_from_json(resume['execution_state'])
         execution_state.delivery_only = delivery_only_job(job)
         execution_state.plan_required = not (len(skill_contexts) == 1 and bool(getattr(job, "follow_skill_flow", False)))
@@ -712,29 +690,49 @@ async def _run_agent_loop(
         repeated_action, repeat_count = resume['repeated_action'], resume['repeat_count']
         recoverable_errors, tool_operation_count = resume['recoverable_errors'], resume['tool_operation_count']
         for context, executed in zip(skill_contexts, resume['fixed_executed']): context['fixed_executed'] = executed
-        job.memory.data = {**job.memory.data, **resume['memory']}
+        job.memory.data = restored_memory(job.memory.data, resume['memory'])
+        if task_environment(job):
+            refresh_environment(messages, job, skill_contexts, delivery_only=execution_state.delivery_only,
+                                contracts=contracts)
         db.commit()
-        messages.append({'role': 'user', 'content': 'The Worker recovered a verified persistent workspace snapshot. Continue the next turn; completed tool results are preserved. Processes and /tmp were not restored.'})
+        history_note = ('Earlier history was shortened. Use recall_result and workspace evidence; '
+                        'do not repeat previously completed operations. '
+                        if resume.get('omitted_history_messages') else '')
+        messages.append({'role': 'user', 'content': 'The Worker recovered a verified persistent workspace snapshot. '
+                         + history_note + 'Continue the next turn. Processes and /tmp were not restored.'})
     else:
         # Fresh attempt: seed context with the current workspace tree. A listing
         # failure degrades to an empty tree (the agent can still list via tools)
         # instead of aborting the task.
         try:
-            file_tree = await sandbox.list_files("/workspace")
+            provisioned = getattr(sandbox, 'immutable_workspace_paths', ())
+            if len(skill_contexts) == 1 and (
+                task_environment(job).get("probe_source") == "prepared_image"
+                or (task_environment(job) and skill_contexts[0].get('archive_path') in provisioned)
+            ):
+                file_tree = staged_files(skill_contexts[0], job.input_files)
+            else:
+                file_tree = await sandbox.list_files("/workspace")
         except SandboxRuntimeError as exc:
             if exc.code != "SANDBOX_LIST_FAILED":
                 raise
             logger.warning("workspace listing unavailable for fresh run job_id=%s: %s", job.id, exc)
             file_tree = []
-        messages = _agent_messages(job, skill_contexts, file_tree)
+        messages = _agent_messages(job, skill_contexts, file_tree, contracts)
         if not execution_state.plan_required:
             add_job_event(db, job, 'status', '沿用 Skill 既定流程',
                           '已由管理员开启，直接执行 Skill 的步骤',
                           status='succeeded', data={'planning_mode': 'skill_flow'})
             db.commit()
-    if not execution_state.plan_required and isinstance(gateway, OpenAICompatibleGateway):
-        gateway = gateway.without_plan_tool()
+    if isinstance(gateway, OpenAICompatibleGateway):
+        gateway = gateway.for_sandbox(plan_required=execution_state.plan_required,
+                                      fixed=any(c.get("fixed_execution") for c in skill_contexts),
+                                      workflows=any(c["workflows"] for c in contracts),
+                                      single_skill=len(skill_contexts) == 1,
+                                      upgrades=task_environment(job).get("environment_upgrade_supported", True))
     agent_tools = getattr(gateway, "agent_tools", SANDBOX_AGENT_TOOLS)
+    exchange_index = ExchangeIndex()
+    schema_cost = estimate_tokens(agent_tools) if getattr(gateway, '_native_tools_available', False) else 0
     durable = bool(settings.durable_checkpoints_enabled or resume) and isinstance(sandbox, DockerSandbox)
     fence = checkpoint_fence or (lambda: None)
 
@@ -778,6 +776,7 @@ async def _run_agent_loop(
             try:
                 await save_checkpoint(db, job, sandbox, {
                     'next_turn': turn_number, 'messages': messages,
+                    'omitted_history_messages': (resume or {}).get('omitted_history_messages', 0),
                     'execution_state': state_to_json(execution_state),
                     'versions': [x['skill_version_id'] for x in job.selected_skills], 'model_name': job.model_name,
                     'repeated_action': repeated_action, 'repeat_count': repeat_count,
@@ -832,15 +831,16 @@ async def _run_agent_loop(
         )
         db.commit()
         reasoning_started_at = time.perf_counter()
-        projection_started = time.perf_counter() if observe_context_enabled else 0
-        budget_diagnostics: dict[str, Any] = {}
-        tool_tokens = (estimate_tokens(agent_tools)
-                       if getattr(gateway, '_native_tools_available', False) else 0)
+        projection_started = time.perf_counter()
+        budget_diagnostics = {key: budget_snapshot[key] for key in ('context_tokens', 'max_output_tokens')}
+        tool_tokens = schema_cost if getattr(gateway, '_native_tools_available', False) else 0
         try:
             model_messages = project_context(messages, checkpoint=execution_state.checkpoint(),
                 skill_contexts=skill_contexts, loaded=execution_state.loaded_skills,
                 completed=execution_state.completed_skill_indexes,
                 max_tokens=input_budget, tool_tokens=tool_tokens,
+                result_memory=execution_state.result_memory,
+                exchange_index=exchange_index, stage_context=stages,
                 initial_exchange_reserve=2048, diagnostics=budget_diagnostics)
         except ValueError as exc:
             reasoning_event.status = 'failed'
@@ -854,14 +854,15 @@ async def _run_agent_loop(
             db.commit()
             raise SandboxRuntimeError("AGENT_CONTEXT_LIMIT", str(exc)) from exc
         observation = None
+        budget_diagnostics['projection_ms'] = _event_duration_ms(projection_started)
         if observe_context_enabled:
-            turn_timing['context_projection_ms'] = _event_duration_ms(projection_started)
+            turn_timing['context_projection_ms'] = budget_diagnostics['projection_ms']
             observation_started = time.perf_counter()
             observation = safe_observe_context(messages, model_messages, skill_contexts=skill_contexts)
             turn_timing['context_observation_ms'] = _event_duration_ms(observation_started)
         reasoning_event.data = {
             **(reasoning_event.data or {}),
-            "input_estimated_tokens": estimate_tokens(model_messages),
+            "input_estimated_tokens": budget_diagnostics["request_estimated_tokens"] - tool_tokens,
             "message_count": len(model_messages),
             "context_budget": budget_diagnostics,
             **({'context_observation': observation, 'turn_timing': turn_timing} if observe_context_enabled else {}),
@@ -916,7 +917,9 @@ async def _run_agent_loop(
                 if not delivery_error:
                     delivery_request = calls[0][1]['delivery']
         batch = None
-        batch_turn_error = None
+        batch_turn_error = validate_native_group(
+            [action for _, action in calls], plan_required=execution_state.plan_required,
+        )
         if any(action.get('action') in {'read_files', 'run_commands', 'run_skill_workflow'} for _, action in calls):
             if len(calls) != 1:
                 batch_turn_error = 'Call read_files, run_commands or run_skill_workflow alone in a reasoning turn.'
@@ -1003,20 +1006,16 @@ async def _run_agent_loop(
         reasoning_event.status = "failed" if action_feedback else "succeeded"
         reasoning_event.detail = ("模型回复没有可执行的工具名称，下一轮将重新调用"
                                   if action_feedback else f"已规划 {len(calls)} 个工具操作")
-        summary_source = ""
-        if isinstance(result.assistant_message, dict):
-            for field in ("reasoning_content", "content"):
-                value = result.assistant_message.get(field)
-                if isinstance(value, str) and value.strip():
-                    summary_source = value
-                    break
+        # Provider reasoning belongs only in the model exchange. Public event
+        # summaries contain known tool names, never arguments or private text.
+        names = [action["action"] for _, action in calls if action.get("action") in TOOL_NAMES]
         reasoning_event.data = {
             **(reasoning_event.data or {}),
             "planned_operations": len(calls),
             "duration_ms": _event_duration_ms(reasoning_started_at),
         }
-        if summary_source:
-            reasoning_event.data["summary"] = " ".join(summary_source.split())[:160]
+        if names:
+            reasoning_event.data["summary"] = " → ".join(dict.fromkeys(names))[:160]
         transport_stats = getattr(result, "transport_stats", None)
         if transport_stats:
             reasoning_event.data["model_transport"] = transport_stats
@@ -1024,9 +1023,14 @@ async def _run_agent_loop(
             reasoning_event.data["model_requests"] = list(result.model_requests)
         if action_feedback:
             reasoning_event.data["error_code"] = "MODEL_ACTION_NAME_INVALID"
-        if observe_context_enabled:
-            reasoning_event.data = {**reasoning_event.data, 'turn_timing': dict(turn_timing),
-                                    'provider_usage': provider_usage(result.token_usage)}
+        usage = provider_usage(result.token_usage)
+        output = result.assistant_message if result.assistant_message is not None else result.output
+        reasoning_event.data = {
+            **reasoning_event.data,
+            'output_estimated_tokens': estimate_tokens(output),
+            **({'provider_usage': usage} if observe_context_enabled or usage['available'] else {}),
+            **({'turn_timing': dict(turn_timing)} if observe_context_enabled else {}),
+        }
 
         if result.assistant_message is not None:
             messages.append(result.assistant_message)
@@ -1073,6 +1077,7 @@ async def _run_agent_loop(
             # offload behavior. Their replies are collected locally so the
             # provider receives exactly one reply for the parent tool_call_id.
             messages = []
+        failed_call_index = None
         for call_index, (tool_call_id, action) in enumerate(calls, 1):
             tool_operation_count += 1
             if settings.sandbox_max_agent_tool_calls > 0 and tool_operation_count > settings.sandbox_max_agent_tool_calls:
@@ -1082,6 +1087,29 @@ async def _run_agent_loop(
                 )
             if job_cancelled():
                 raise AgentJobCancelled("Workflow job was cancelled")
+
+            if failed_call_index is not None and action.get("action") not in {
+                "list_files", "read_file", "read_skill", "recall_result",
+            }:
+                # The provider must receive a paired reply even for skipped
+                # actions. Do not record an unexecuted write as model progress.
+                payload = {
+                    "ok": False, "skipped": True, "error_code": "PRIOR_TOOL_FAILED",
+                    "failed_index": failed_call_index,
+                    "hint": "Not executed. Inspect the failed call and keep successful outputs before continuing.",
+                }
+                name = str(action["action"])
+                context = ToolCallContext(turn=turn_number, step=1, operation=tool_operation_count,
+                                          name=name, action=action, tool_call_id=tool_call_id)
+                agent_session.tool_call(context)
+                _append_tool_result(messages, result, name, payload, tool_call_id=tool_call_id)
+                agent_session.tool_result(context, payload)
+                add_job_event(db, job, "tool", "跳过后续操作", f"本轮第 {failed_call_index} 个工具失败，未执行此操作",
+                              status="skipped", data={"tool": name, "turn": turn_number,
+                                  "operation": tool_operation_count, "skipped": True,
+                                  "failed_index": failed_call_index, "error_code": "PRIOR_TOOL_FAILED"})
+                db.commit()
+                continue
 
             skip_plan = action.get("action") == "update_plan" and not execution_state.plan_required
             if skip_plan:
@@ -1266,6 +1294,9 @@ async def _run_agent_loop(
                 if job_cancelled():
                     raise AgentJobCancelled('Workflow job was cancelled')
                 if payload.get('upgraded'):
+                    refresh_environment(messages, job, skill_contexts, delivery_only=execution_state.delivery_only,
+                                        contracts=contracts)
+                    execution_state.mutation_epoch += 1
                     execution_state._observation_cache.clear()
                     execution_state._stable_path_cache.clear()
                     execution_state.observation_accesses.clear()
@@ -1382,6 +1413,9 @@ async def _run_agent_loop(
                 except (ModelGatewayError, SandboxRuntimeError) as exc:
                     payload = {'ok': False, 'error_code': exc.code, 'message': str(exc)}
                 payload = await _append_tool_result_with_offload(messages, result, action_name, payload, sandbox=sandbox, turn_number=turn_number, operation_number=tool_operation_count, tool_call_id=tool_call_id)
+            elif action_name == "recall_result":
+                payload = recall_result(execution_state.result_memory, action, execution_state.mutation_epoch)
+                _append_tool_result(messages, result, action_name, payload, tool_call_id=tool_call_id)
             elif action_name == "read_skill":
                 payload = execution_state.read_skill(
                     int(action.get("skill_index") or 0), skill_contexts
@@ -1620,6 +1654,10 @@ async def _run_agent_loop(
                     payload = _command_result_payload(
                         command_result, timeout_seconds=command_timeout
                     )
+                    if stages:
+                        check = stages.validator(argv, str(action.get('cwd') or skill_root))
+                        if check:
+                            payload['stage_check'] = check
                     payload = await capture_failure_diagnostics(payload, sandbox=sandbox,
                         cwd=str(action.get('cwd') or skill_root), secrets=diagnostic_secrets)
                     if command_result.timed_out:
@@ -1892,6 +1930,8 @@ async def _run_agent_loop(
             agent_session.tool_result(context, payload)
             if isinstance(payload, dict) and (payload.get('ok') is False or payload.get('exit_code', 0) != 0):
                 recoverable_errors += 1
+                if not batch and len(calls) > 1 and not batch_turn_error and not delivery_error:
+                    failed_call_index = failed_call_index or call_index
             else:
                 recoverable_errors = 0
             if action_name in {'command', 'run_python', 'write_file', 'run_fixed_skill'} and execution_state.step_artifacts:

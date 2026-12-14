@@ -1,7 +1,18 @@
 from copy import deepcopy
+from .result_memory import MAX_PAGE
 
 
 def extend_tools(tools: list[dict]) -> None:
+    tools.append({"type": "function", "function": {
+        "name": "recall_result",
+        "description": ("Read an earlier command, Python or verifier reply by operation number. "
+                        "Historical evidence only. Offsets are characters in the original JSON payload."),
+        "parameters": {"type": "object", "additionalProperties": False, "required": ["operation"],
+                       "properties": {"operation": {"type": "integer", "minimum": 1},
+                                      "offset": {"type": "integer", "minimum": 0},
+                                      "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE},
+                                      "reason": {"type": "string"}}},
+    }})
     by_name = {item['function']['name']: item['function'] for item in tools}
     structured=deepcopy(by_name['write_file'])
     structured['name']='write_json'

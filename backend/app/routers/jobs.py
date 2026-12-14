@@ -4,14 +4,14 @@ import hashlib
 import json
 import re
 from io import BytesIO
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from ..attachment_analysis import (
     AttachmentAnalysis,
@@ -20,19 +20,20 @@ from ..attachment_analysis import (
     attachment_media_type,
     run_attachment_analyses,
 )
+from .. import artifact_preview as preview
 from ..config import settings
 from ..attachment_requests import MAX_REQUEST_ATTACHMENTS, parse_existing_file_ids
 from ..conversation_service import can_run_version
 from ..database import get_db
-from ..deps import current_user
+from ..deps import active_endpoint, current_user
 from ..execution_runtime import ensure_job_run, fail_run
 from ..model_gateway import ModelGatewayError, OpenAICompatibleGateway, get_model_gateway
 from ..models import AgentConversation, AgentMessage, AgentMessageFile, Artifact, Endpoint, JobInputFile, JobStatus, JobStep, JobStepStatus, Skill, SkillVersion, User, VersionStatus, WorkflowEndpointRequest, WorkflowJob, WorkflowJobModel, WorkflowJobPrompt, WorkflowJobSkill, utcnow
 from ..models import WorkflowJobMemory, RunStatus, JobEvent
 from pydantic import BaseModel, Field
 from ..runtime_profile import version_runtime_profile
-from ..schemas import ArtifactRead, Message, WorkflowJobRead
-from ..security import verify_endpoint_key
+from ..schemas import ArtifactRead, Message, WorkflowJobRead, WorkflowJobPage, WorkflowJobProgress
+from ..read_options import JOB_READ
 from ..services import add_audit, resolve_endpoint_version
 from ..storage import storage
 from ..workflow_execution import add_job_event, execute_instruction_job_background, set_step
@@ -50,9 +51,12 @@ router = APIRouter(tags=["workflow-jobs"])
 MAX_JOB_SKILLS = 5
 
 
-def _owned_job(db: Session, job_id: str, user: User) -> WorkflowJob:
-    job = db.get(WorkflowJob, job_id)
-    if job is None or job.user_id != user.id:
+def _owned_job(db: Session, job_id: str, user: User, *, detail: bool = False) -> WorkflowJob:
+    statement = select(WorkflowJob).where(WorkflowJob.id == job_id, WorkflowJob.user_id == user.id)
+    if detail:
+        statement = statement.options(*JOB_READ)
+    job = db.scalar(statement)
+    if job is None:
         raise HTTPException(status_code=404, detail="Workflow job not found")
     return job
 
@@ -464,7 +468,7 @@ def _prepare_file_job(
 ) -> tuple[WorkflowJob, str | None, dict]:
     selected_versions = versions or [version]
     from ..environment_preparation import prepare_job_environment
-    prepared_environment = prepare_job_environment(db, selected_versions)
+    prepared_environment = prepare_job_environment(db, selected_versions, read_package=storage.read)
     profile = _job_runtime_profile(selected_versions)
     network_versions = [item for item in selected_versions if item.network_enabled]
     job = WorkflowJob(
@@ -564,19 +568,6 @@ def _prepare_file_job(
         details=details,
     )
     return job, extracted_text, profile
-
-
-def _active_endpoint(db: Session, endpoint_slug: str, endpoint_key: str | None) -> Endpoint:
-    endpoint = db.scalar(
-        select(Endpoint).where(
-            Endpoint.slug == endpoint_slug, Endpoint.is_active.is_(True), Endpoint.deleted_at.is_(None),
-        )
-    )
-    if endpoint is None:
-        raise HTTPException(status_code=404, detail="Endpoint not found")
-    if not endpoint_key or not verify_endpoint_key(endpoint_key, endpoint.api_key_hash):
-        raise HTTPException(status_code=401, detail="Invalid endpoint key")
-    return endpoint
 
 
 def _endpoint_job(db: Session, endpoint: Endpoint, job_id: str) -> WorkflowJob:
@@ -683,6 +674,15 @@ def _cancel_job(
     return Message(message="Workflow job cancelled")
 
 
+def _job_artifact(db: Session, job: WorkflowJob, artifact_id: str) -> Artifact:
+    artifact = db.get(Artifact, artifact_id)
+    if artifact is None or artifact.job_id != job.id or artifact.user_id != job.user_id:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    if artifact.purged_at is not None:
+        raise HTTPException(status_code=410, detail="产物已超过 15 天保留期")
+    return artifact
+
+
 def _artifact_download(
     db: Session,
     job: WorkflowJob,
@@ -691,11 +691,7 @@ def _artifact_download(
     actor: User | None,
     audit_details: dict | None = None,
 ) -> Response:
-    artifact = db.get(Artifact, artifact_id)
-    if artifact is None or artifact.job_id != job.id or artifact.user_id != job.user_id:
-        raise HTTPException(status_code=404, detail="Artifact not found")
-    if artifact.purged_at is not None:
-        raise HTTPException(status_code=410, detail="产物已超过 15 天保留期")
+    artifact = _job_artifact(db, job, artifact_id)
     data = storage.read(artifact.storage_path)
     details = {"job_id": job.id, "sha256": artifact.sha256}
     details.update(audit_details or {})
@@ -1099,7 +1095,7 @@ async def invoke_workflow_endpoint(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     db: Session = Depends(get_db),
 ) -> WorkflowJobRead:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     profile = version_runtime_profile(endpoint.skill_version)
     if profile.get("execution_mode") != "sandbox_required":
         raise HTTPException(
@@ -1230,7 +1226,7 @@ def get_workflow_endpoint_job(
     endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
     db: Session = Depends(get_db),
 ) -> WorkflowJobRead:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     return _job_read(_endpoint_job(db, endpoint, job_id))
 
 
@@ -1244,7 +1240,7 @@ def cancel_workflow_endpoint_job(
     endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
     db: Session = Depends(get_db),
 ) -> Message:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     job = _endpoint_job(db, endpoint, job_id)
     return _cancel_job(
         db,
@@ -1264,9 +1260,66 @@ def list_workflow_endpoint_artifacts(
     endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
     db: Session = Depends(get_db),
 ) -> list[ArtifactRead]:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     job = _endpoint_job(db, endpoint, job_id)
     return [ArtifactRead.model_validate(item) for item in job.artifacts]
+
+
+def _issue_preview(
+    db: Session, response: Response, job: WorkflowJob, artifact_id: str, *,
+    user: User | None = None, endpoint: Endpoint | None = None, origin: str | None = None,
+) -> preview.PreviewLink:
+    artifact = _job_artifact(db, job, artifact_id)
+    link = preview.issue(artifact, endpoint, origin, finished_at=job.finished_at)
+    response.headers.update(preview.NO_STORE)
+    add_audit(db, actor=user, action="workflow_artifact.preview_link",
+              resource_type="artifact", resource_id=artifact.id,
+              details={"job_id": artifact.job_id, "endpoint_id": endpoint.id if endpoint else None,
+                       "embed_origin": origin})
+    db.commit()
+    return link
+
+
+@router.post("/workflow-endpoints/{endpoint_slug}/jobs/{job_id}/artifacts/{artifact_id}/preview-url")
+def endpoint_preview_link(
+    endpoint_slug: str, job_id: str, artifact_id: str, response: Response,
+    options: preview.PreviewOptions | None = None,
+    endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
+    db: Session = Depends(get_db),
+) -> preview.PreviewLink:
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
+    job = _endpoint_job(db, endpoint, job_id)
+    return _issue_preview(db, response, job, artifact_id,
+                          endpoint=endpoint, origin=options.embed_origin if options else None)
+
+
+@router.post("/jobs/{job_id}/artifacts/{artifact_id}/preview-url")
+def user_preview_link(
+    job_id: str, artifact_id: str, response: Response,
+    user: User = Depends(current_user), db: Session = Depends(get_db),
+) -> preview.PreviewLink:
+    return _issue_preview(db, response, _owned_job(db, job_id, user), artifact_id, user=user)
+
+
+@router.get(preview.PATH, response_class=Response)
+def show_preview(
+    ticket: str = "", x_skillgo_preview_ticket: Annotated[str | None, Header(include_in_schema=False)] = None,
+    db: Session = Depends(get_db),
+) -> Response:
+    claims = preview.verify(ticket or x_skillgo_preview_ticket or "")
+    user = db.get(User, claims["sub"])
+    if user is None or not user.is_active:
+        raise HTTPException(403, "Preview unavailable", headers=preview.NO_STORE)
+    endpoint = None
+    if claims.get("endpoint"):
+        endpoint = db.get(Endpoint, claims["endpoint"])
+        if (not endpoint or not endpoint.is_active or endpoint.deleted_at or endpoint.owner_id != user.id):
+            raise HTTPException(403, "Preview unavailable", headers=preview.NO_STORE)
+        job = _endpoint_job(db, endpoint, claims["job"])
+    else:
+        job = _owned_job(db, claims["job"], user)
+    preview.retention_deadline(job.finished_at, utcnow())
+    return preview.render(_job_artifact(db, job, claims["artifact"]), claims, endpoint)
 
 
 @router.get("/workflow-endpoints/{endpoint_slug}/jobs/{job_id}/artifacts/{artifact_id}/download")
@@ -1277,7 +1330,7 @@ def download_workflow_endpoint_artifact(
     endpoint_key: Annotated[str | None, Header(alias="X-SkillGo-Key")] = None,
     db: Session = Depends(get_db),
 ) -> Response:
-    endpoint = _active_endpoint(db, endpoint_slug, endpoint_key)
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     job = _endpoint_job(db, endpoint, job_id)
     return _artifact_download(
         db,
@@ -1295,11 +1348,73 @@ def list_workflow_jobs(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> list[WorkflowJobRead]:
-    statement = select(WorkflowJob).where(WorkflowJob.user_id == user.id)
+    statement = select(WorkflowJob).options(*JOB_READ).where(WorkflowJob.user_id == user.id)
     if skill_id:
         statement = statement.where(WorkflowJob.skill_id == skill_id)
     jobs = db.scalars(statement.order_by(WorkflowJob.created_at.desc()).limit(min(max(limit, 1), 100))).all()
     return [_job_read(item) for item in jobs]
+
+
+@router.get("/jobs/overview", response_model=WorkflowJobPage)
+def workflow_overview(
+    group: Literal["all", "active", "attention", "succeeded", "cancelled"] = "all",
+    q: str = Query("", max_length=120),
+    offset: int = Query(0, ge=0, le=2_147_483_647),
+    limit: int = Query(20, ge=1, le=50),
+    user: User = Depends(current_user), db: Session = Depends(get_db),
+) -> WorkflowJobPage:
+    """List only summary columns. Never materialize event logs, prompts or file bodies here."""
+    filters = [WorkflowJob.user_id == user.id]
+    needle = q.strip()
+    if needle:
+        filters.append(or_(
+            WorkflowJob.instruction.icontains(needle, autoescape=True),
+            WorkflowJob.id.icontains(needle, autoescape=True),
+            WorkflowJob.skill.has(Skill.name.icontains(needle, autoescape=True)),
+            WorkflowJob.skill_bindings.any(WorkflowJobSkill.skill.has(Skill.name.icontains(needle, autoescape=True))),
+            WorkflowJob.artifacts.any(Artifact.filename.icontains(needle, autoescape=True)),
+            WorkflowJob.input_files.any(JobInputFile.filename.icontains(needle, autoescape=True)),
+        ))
+    buckets = {
+        "attention": [JobStatus.FAILED, JobStatus.BLOCKED, JobStatus.WAITING_USER],
+        "succeeded": [JobStatus.SUCCEEDED], "cancelled": [JobStatus.CANCELLED],
+        "active": [JobStatus.CREATED, JobStatus.PREPARING, JobStatus.QUEUED, JobStatus.RUNNING,
+                   JobStatus.PRODUCING_ARTIFACTS, JobStatus.VERIFYING],
+    }
+    totals = dict(db.execute(select(WorkflowJob.status, func.count(WorkflowJob.id))
+                             .where(*filters).group_by(WorkflowJob.status)).all())
+    counts = {name: sum(totals.get(s, 0) for s in statuses) for name, statuses in buckets.items()}
+    counts["all"] = sum(totals.values())
+    if group != "all":
+        filters.append(WorkflowJob.status.in_(buckets[group]))
+    artifacts = select(func.count(Artifact.id)).where(
+        Artifact.job_id == WorkflowJob.id, Artifact.user_id == user.id, Artifact.purged_at.is_(None))
+    skills = select(func.count(WorkflowJobSkill.skill_id)).where(WorkflowJobSkill.job_id == WorkflowJob.id)
+    rows = db.execute(select(
+        WorkflowJob.id, WorkflowJob.skill_id, WorkflowJob.skill_version_id,
+        Skill.name.label("skill_name"), SkillVersion.version, WorkflowJob.status, WorkflowJob.created_at,
+        func.substr(WorkflowJob.instruction, 1, 180).label("instruction"),
+        artifacts.scalar_subquery().label("artifact_count"), skills.scalar_subquery().label("skill_count"),
+    ).join(WorkflowJob.skill).join(WorkflowJob.skill_version).where(*filters)
+        .order_by(WorkflowJob.created_at.desc(), WorkflowJob.id.desc()).offset(offset).limit(limit)).mappings()
+    return WorkflowJobPage(items=list(rows), counts=counts)
+
+
+@router.get("/jobs/{job_id}/progress", response_model=WorkflowJobProgress)
+def workflow_progress(
+    job_id: str, after: int = Query(0, ge=0, le=2_147_483_647),
+    watch: list[int] | None = Query(None, max_length=32),
+    user: User = Depends(current_user), db: Session = Depends(get_db),
+) -> WorkflowJobProgress:
+    """Refresh new events and earlier pending events whose final status can change in place."""
+    if any(seq < 1 or seq > after for seq in watch or []):
+        raise HTTPException(422, "watch must refer to a previously received event")
+    changed = or_(JobEvent.sequence > after, JobEvent.sequence.in_(watch or []))
+    job = db.scalar(select(WorkflowJob).where(WorkflowJob.id == job_id, WorkflowJob.user_id == user.id)
+                    .options(joinedload(WorkflowJob.memory), selectinload(WorkflowJob.events.and_(changed))))
+    if job is None:
+        raise HTTPException(404, "Workflow job not found")
+    return WorkflowJobProgress.model_validate(job)
 
 
 @router.get("/jobs/{job_id}", response_model=WorkflowJobRead)
@@ -1308,7 +1423,7 @@ def get_workflow_job(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> WorkflowJobRead:
-    return _job_read(_owned_job(db, job_id, user))
+    return _job_read(_owned_job(db, job_id, user, detail=True))
 
 
 class WorkflowAnswer(BaseModel):

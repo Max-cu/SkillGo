@@ -16,10 +16,11 @@ from ..conversation_service import (
     release_conversation,
 )
 from ..database import get_db
-from ..deps import admin_user, current_user
+from ..deps import active_endpoint, admin_user, current_user
 from ..execution import RunValidationError, execute_instruction_run, validate_input
 from ..model_config_service import DEFAULT_CONFIG_ID, ensure_model_connection_rows, model_connection_from_db, normalize_capabilities, normalize_models
 from ..model_gateway import ModelConnection, ModelGatewayError, OpenAICompatibleGateway, get_model_gateway
+from ..read_options import RUN_READ
 from ..models import (
     Conversation,
     Endpoint,
@@ -55,7 +56,7 @@ from ..schemas import (
     RunCreate,
     RunRead,
 )
-from ..security import generate_endpoint_key, verify_endpoint_key
+from ..security import generate_endpoint_key
 from ..services import add_audit, endpoint_read, resolve_endpoint_version, run_read
 from ..workspace_service import workspace_context
 
@@ -199,7 +200,7 @@ def list_runs(
     )
     if user.role in (Role.ADMIN, Role.SUPER_ADMIN):
         statement = select(Run)
-    runs = db.scalars(statement.order_by(Run.created_at.desc()).limit(limit)).all()
+    runs = db.scalars(statement.options(*RUN_READ).order_by(Run.created_at.desc()).limit(limit)).all()
     return [run_read(item) for item in runs]
 
 
@@ -382,15 +383,7 @@ async def invoke_endpoint(
     db: Session = Depends(get_db),
     gateway: OpenAICompatibleGateway = Depends(get_model_gateway),
 ) -> InvokeResponse:
-    endpoint = db.scalar(
-        select(Endpoint).where(
-            Endpoint.slug == endpoint_slug, Endpoint.is_active.is_(True), Endpoint.deleted_at.is_(None),
-        )
-    )
-    if endpoint is None:
-        raise HTTPException(status_code=404, detail="Endpoint not found")
-    if not endpoint_key or not verify_endpoint_key(endpoint_key, endpoint.api_key_hash):
-        raise HTTPException(status_code=401, detail="Invalid endpoint key")
+    endpoint = active_endpoint(db, endpoint_slug, endpoint_key)
     runtime_profile = version_runtime_profile(endpoint.skill_version)
     if runtime_profile["execution_mode"] != "instruction_only":
         raise HTTPException(

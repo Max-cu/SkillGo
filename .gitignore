@@ -41,6 +41,11 @@ backend/storage/
 backend/.test-data/
 
 # Local archives and logs
+/frontend/replay/dist/
+/prepared-48000.json
+/recall-*.json
+/failed-30000.json
+/invalid-30000.json
 /*.zip
 /*.tar
 /*.tar.gz
