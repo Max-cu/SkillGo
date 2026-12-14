@@ -156,7 +156,7 @@ https://github.com/user-attachments/assets/eb3e6cdf-cda6-434b-a0a9-4cc0d37262f4
 ```bash
 git clone https://github.com/Max-cu/SkillGo.git
 cd SkillGo
-git checkout v1.0.0
+git checkout v1.1.0
 cp .env.example .env
 ```
 
@@ -258,6 +258,17 @@ SkillGo 由 **Web / FastAPI 控制面、PostgreSQL 与文件存储、可信 Work
 本文描述当前 `main`。生产部署请选择经过验证的提交或 [Release](https://github.com/Max-cu/SkillGo/releases)，并参考对应版本文档；历史设计记录不代表当前功能开关或部署状态。
 
 <details>
+<summary>v1.1.0 · 复用执行环境与交互式报告预览（点击展开）</summary>
+
+- 上传阶段准备 Skill 依赖，运行阶段复用通过核验的环境。
+- 工作台展示任务进度、工具调用与上下文预算。单个 Skill 的运行机制详见[执行说明](docs/single-skill-runtime.md)。
+- 在工作台或业务页面查看自包含 HTML 报告，保留原始下载接口。详见[预览接入示例](docs/html-preview.md)。
+
+[查看 v1.1.0 发布说明](RELEASE_NOTES.md) · [完整变更记录](CHANGELOG.md)
+
+</details>
+
+<details>
 <summary>v1.0.0：让 Skill 顺畅执行到交付（点击展开）</summary>
 
 - **沿用既定流程**：管理员可按 Skill 版本开启，单 Skill 任务不再强制重列执行计划；完整 Skill、前置条件和自带校验仍交给模型遵循。
@@ -266,7 +277,7 @@ SkillGo 由 **Web / FastAPI 控制面、PostgreSQL 与文件存储、可信 Work
 - **通用自动交付**：默认对全部账号、Skill 和文件格式可用；模型在最后操作前声明产物，操作及自带校验成功、文件确为本组新建或更新且收集一致后，可省去独立结束轮次。
 - **网页与 API 一致**：新任务继承所绑定版本的联网和既定流程设置，不要求外部调用方重复配置。
 
-[查看 v1.0.0 发布说明](RELEASE_NOTES.md) · [完整变更记录](CHANGELOG.md)
+[查看 v1.0.0 发布说明](https://github.com/Max-cu/SkillGo/releases/tag/v1.0.0) · [完整变更记录](CHANGELOG.md)
 
 </details>
 

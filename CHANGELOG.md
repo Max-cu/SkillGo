@@ -2,6 +2,28 @@
 
 所有重要变更都记录在此文件中。版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.1.0] - 2026-12-14
+
+### 执行环境与智能体
+
+- 在上传阶段准备 Skill 依赖。任务启动时校验镜像、构建规范和探测结果，复用符合条件的 Python 环境。
+- 单个 Skill 的任务保留完整执行指令，按阶段组织工具和上下文，支持回查历史输出。工作台展示任务进度、上下文预算和工具事件。
+- 批量工具调用在执行前整组校验参数。发生错误时跳过后续写入和执行，保留诊断信息。
+- 默认不按轮次或工具调用次数截断任务。部署者仍可配置上限，沙箱命令时限和资源限制继续生效。
+
+### 业务 API 与报告交付
+
+- 异步端点可选择跟随新版或固定版本，支持删除端点并保留历史任务。重复使用同一幂等键提交不同内容时返回冲突。
+- 工作台和业务后端可为 HTML 产物申请签名预览链接。链接随产物保留期到期，最长 15 天。下载接口仍返回原文件。
+- 自包含报告可在隔离的 iframe 内运行内联脚本，支持 Canvas、搜索和筛选。外部资源与网络请求仍受限。
+- 端点页面提供提交、查询、获取产物、申请预览、嵌入和下载的分步示例。
+
+### 从 1.0.0 升级
+
+- 升级前备份数据库、文件存储和部署配置，等待在途任务结束。此版本包含请求指纹、端点版本跟随和端点删除三项数据库迁移，目标版本为 `20261209_0012`。
+- 同步更新 API、Worker 和前端网关。使用自定义反向代理时，请核对预览路径的响应头，并避免在日志中记录签名链接。
+- 跨站嵌入时由业务后端指定可信的 `embed_origin`，可用 `SKILLGO_PREVIEW_ORIGINS` 限定来源。API Key 仅保存在业务后端。
+
 ## [1.0.0] - 2026-10-22
 
 本版本重新发布，标签更新到包含以下改动的提交；旧源码包需重新下载，已有克隆需刷新标签。
@@ -282,7 +304,9 @@
 - 任务容器默认非 root、只读根文件系统、去除 Linux Capabilities 并限制 CPU、内存和 PID。
 - 本机密钥、运行数据、用户文件和备份默认被版本库忽略。
 
-[Unreleased]: https://github.com/Max-cu/SkillGo/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Max-cu/SkillGo/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Max-cu/SkillGo/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/Max-cu/SkillGo/releases/tag/v1.0.0
 [0.4.0]: https://github.com/Max-cu/SkillGo/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Max-cu/SkillGo/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Max-cu/SkillGo/compare/v0.2.6...v0.3.0
