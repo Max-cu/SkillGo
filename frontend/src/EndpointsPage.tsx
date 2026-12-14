@@ -7,13 +7,33 @@ import { Breadcrumbs, EmptyState, PageTitle, TiltSurface } from "./components";
 import type { Endpoint, EndpointCreated } from "./types";
 import { useLoad } from "./useLoad";
 import { endpointInvokePath } from "./skillDisplay";
+import { endpointExamples } from "./endpointExamples";
 
-function endpointCurlExample(endpoint: Endpoint) {
-  const url = `${window.location.origin}${endpointInvokePath(endpoint)}`;
-  if (endpoint.invocation_mode === "async") {
-    return `curl -X POST "${url}" \\\n+  -H "X-SkillGo-Key: $SKILLGO_API_KEY" \\\n+  -H "Idempotency-Key: request-001" \\\n+  -F "file=@./input.docx" \\\n+  -F "instruction=请完整执行并生成产物"`;
-  }
-  return `curl -X POST "${url}" \\\n+  -H "X-SkillGo-Key: $SKILLGO_API_KEY" \\\n+  -H "Content-Type: application/json" \\\n+  -d '{"input":{"content":"请总结这段内容"}}'`;
+function EndpointGuide({ endpoint, copiedKey, copy }: {
+  endpoint: Endpoint;
+  copiedKey?: string;
+  copy: (key: string, label: string, value: string) => Promise<void>;
+}) {
+  const [step, setStep] = useState(0);
+  const examples = endpointExamples(endpoint, window.location.origin);
+  const example = examples[step] ?? examples[0];
+  const key = `example-${endpoint.id}-${step}`;
+  const copied = copiedKey === key;
+  return <details className="endpoint-guide">
+    <summary><Code2 size={14} />{examples.length > 1 ? "调用示例 · 提交、预览与下载" : "查看 cURL 调用示例"}</summary>
+    <div>
+      {examples.length > 1 && <div className="endpoint-steps" role="group" aria-label="调用步骤">
+        {examples.map(({ title }, index) => <button type="button" key={title}
+          aria-pressed={index === step} onClick={() => setStep(index)}>{index + 1} {title}</button>)}
+      </div>}
+      <p>{example.hint}</p>
+      <pre><code>{example.code}</code></pre>
+      <button className={`button ghost compact ${copied ? "copied" : ""}`} type="button"
+        onClick={() => void copy(key, example.title + "示例", example.code)}>
+        {copied ? <Check size={14} /> : <Copy size={14} />}{copied ? "已复制" : "复制示例"}
+      </button>
+    </div>
+  </details>;
 }
 
 function fallbackCopyText(value: string) {
@@ -115,15 +135,12 @@ export function EndpointsPage() {
     {secret && <section className="secret-banner"><div><span className="eyebrow">新密钥 · 仅显示一次</span><strong>{secret.name}</strong><code>{secret.api_key}</code></div><button className={`button secondary ${copyFeedback?.key === "secret" && copyFeedback.tone === "success" ? "copied" : ""}`} onClick={() => void copyText("secret", "API Key", secret.api_key)}>{copyFeedback?.key === "secret" && copyFeedback.tone === "success" ? <Check size={16} /> : <Copy size={16} />}{copyFeedback?.key === "secret" && copyFeedback.tone === "success" ? "已复制" : "复制密钥"}</button></section>}
     {loading ? <div className="panel detail-loading" /> : endpoints.length ? <div className="endpoint-grid">{endpoints.map((endpoint) => {
       const path = endpointInvokePath(endpoint);
-      const curl = endpointCurlExample(endpoint).replaceAll("\n+", "\n");
       const urlCopyKey = `url-${endpoint.id}`;
-      const curlCopyKey = `curl-${endpoint.id}`;
       const urlCopied = copyFeedback?.key === urlCopyKey && copyFeedback.tone === "success";
-      const curlCopied = copyFeedback?.key === curlCopyKey && copyFeedback.tone === "success";
       return <TiltSurface className="endpoint-card-tilt" key={endpoint.id}><article className="panel endpoint-card">
         <header><div><h3>{endpoint.name}</h3><p>{endpoint.skill_name} · {endpoint.active_version ? `调用 v${endpoint.active_version}` : "暂无可用版本"}</p></div><span className={endpoint.is_active ? "endpoint-live" : "endpoint-off"}>{endpoint.is_active ? "运行中" : "已停用"}</span></header>
         <div className="endpoint-url"><code>POST {path}</code><button className={urlCopied ? "copied" : ""} type="button" title={urlCopied ? "调用地址已复制" : "复制调用地址"} aria-label={urlCopied ? "调用地址已复制" : "复制调用地址"} onClick={() => void copyText(urlCopyKey, "调用地址", `${window.location.origin}${path}`)}>{urlCopied ? <Check size={14} /> : <Copy size={14} />}</button></div>
-        <details className="endpoint-guide"><summary><Code2 size={14} />查看 cURL 调用示例</summary><div><pre><code>{curl}</code></pre><button className={`button ghost compact ${curlCopied ? "copied" : ""}`} type="button" onClick={() => void copyText(curlCopyKey, "cURL 示例", curl)}>{curlCopied ? <Check size={14} /> : <Copy size={14} />}{curlCopied ? "已复制" : "复制示例"}</button></div></details>
+        <EndpointGuide endpoint={endpoint} copiedKey={copyFeedback?.tone === "success" ? copyFeedback.key : undefined} copy={copyText} />
         <footer>
           <button className="button ghost compact" type="button" role="switch" aria-checked={endpoint.follow_latest}
             aria-label={`${endpoint.slug} 自动跟随新版`} disabled={endpointBusy}

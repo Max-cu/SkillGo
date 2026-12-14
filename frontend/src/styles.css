@@ -969,6 +969,10 @@ button.version-network-indicator:disabled { cursor: wait; opacity: .42; transfor
 .endpoint-guide summary::-webkit-details-marker { display: none; }
 .endpoint-guide[open] summary { border-bottom: 1px solid #e7e9ef; }
 .endpoint-guide > div { padding: 11px; }
+.endpoint-steps { display: flex; flex-wrap: wrap; gap: 6px; }
+.endpoint-steps button { padding: 6px 9px; border-radius: 7px; border: 1px solid #dee4ef; color: #405570; background: white; font-size: 12px; cursor: pointer; }
+.endpoint-steps button[aria-pressed=true] { color: white; background: #2359ad; border-color: #2359ad; }
+.endpoint-guide p + pre { margin-top: 10px; }
 .endpoint-guide pre { margin: 0 0 10px; padding: 11px; overflow-x: auto; border-radius: 8px; color: #dfe5f6; background: #20232b; font-size: 10px; line-height: 1.6; }
 .endpoint-guide pre code { white-space: pre; }
 .endpoint-guide p { margin: 10px 0 0; color: var(--muted); font-size: 10px; line-height: 1.55; }
