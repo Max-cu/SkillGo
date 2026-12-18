@@ -49,7 +49,7 @@ https://github.com/user-attachments/assets/eb3e6cdf-cda6-434b-a0a9-4cc0d37262f4
 > **说明：** 视频展示 SkillGo 的产品流程。具体文档、表格、演示稿及图像处理能力取决于所上传的 Skill 和配置的模型。
 ![SkillGo benchmark](docs/assets/skillgo-rq1.png)
 
-图中展示了 7 轮对比实验，共 35 次运行。每轮实验中，SkillGo、Pi、OpenCode、dsh 和 Codex 共享同一个 DeepSeek V4 Pro 模型接口，在开启联网搜索的条件下并发执行相同的 LNG 工艺流程报告 PPT 生成任务。SkillGo 在这 7 轮中均生成了 PPTX 文件，耗时中位数为 62.1 分钟。耗时包含模型排队时间，实验未评估演示文稿的内容和排版质量。
+图中展示了 7 轮对比实验，共 35 次运行。每轮实验中，SkillGo、Pi、OpenCode、dsh 和 Codex 共用部署在昇腾 910B 上的 DeepSeek V4 Pro 推理服务，在开启联网搜索的条件下并发执行相同的 LNG 工艺流程报告 PPT 生成任务。SkillGo 在这 7 轮中均生成了 PPTX 文件，耗时中位数为 62.1 分钟。本次实验整体耗时较长，包含模型推理和并发请求的排队时间。实验未评估演示文稿的内容和排版质量。
 
 ## 核心能力
 
