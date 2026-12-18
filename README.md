@@ -47,6 +47,8 @@ https://github.com/user-attachments/assets/eb3e6cdf-cda6-434b-a0a9-4cc0d37262f4
 </p>
 
 > **说明：** 视频展示 SkillGo 的产品流程。具体文档、表格、演示稿及图像处理能力取决于所上传的 Skill 和配置的模型。
+![SkillGo benchmark](docs/assets/skillgo-rq1.png)
+
 ## 核心能力
 
 <p align="center">
